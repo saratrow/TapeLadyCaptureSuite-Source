@@ -15,7 +15,9 @@ internal sealed class RecordingService : IDisposable
     private Process? _process;
     private Task? _previewTask;
     private Task? _errorTask;
+    private Task? _stallMonitorTask;
     private CancellationTokenSource? _cancellation;
+    private CancellationTokenSource? _stallMonitorCancellation;
     private string? _ffmpegPath;
     private string? _videoDevice;
     private AudioSourceInfo? _audioSource;
@@ -23,6 +25,7 @@ internal sealed class RecordingService : IDisposable
     private string? _finalOutputPath;
     private bool _stopping;
     private int _segmentNumber;
+    private string? _activeSegmentPath;
     private bool _disposed;
 
     public bool IsRecording { get; private set; }
@@ -75,6 +78,7 @@ internal sealed class RecordingService : IDisposable
 
         await StartSegmentAsync();
         IsRecording = true;
+        StartSegmentStallMonitor();
     }
 
     public async Task PauseAsync()
@@ -101,6 +105,7 @@ internal sealed class RecordingService : IDisposable
 
         IsPaused = false;
         IsRecording = true;
+        StartSegmentStallMonitor();
     }
 
     public async Task<string> StopSessionAsync()
@@ -113,6 +118,10 @@ internal sealed class RecordingService : IDisposable
         if (IsRecording)
         {
             await StopCurrentProcessAsync();
+        }
+        else
+        {
+            await StopSegmentStallMonitorAsync();
         }
 
         IsRecording = false;
@@ -163,6 +172,10 @@ internal sealed class RecordingService : IDisposable
         if (IsRecording)
         {
             await StopCurrentProcessAsync();
+        }
+        else
+        {
+            await StopSegmentStallMonitorAsync();
         }
 
         IsRecording = false;
@@ -292,6 +305,7 @@ internal sealed class RecordingService : IDisposable
         {
             _process = process;
             _cancellation = cancellation;
+            _activeSegmentPath = segmentPath;
             _stopping = false;
         }
 
@@ -343,6 +357,8 @@ internal sealed class RecordingService : IDisposable
             _stopping = true;
         }
 
+        await StopSegmentStallMonitorAsync();
+
         if (process is null)
         {
             return;
@@ -375,8 +391,142 @@ internal sealed class RecordingService : IDisposable
             {
                 _process = null;
                 _cancellation = null;
+                _activeSegmentPath = null;
                 _stopping = false;
             }
+        }
+    }
+
+    private void StartSegmentStallMonitor()
+    {
+        CancellationTokenSource? previousCancellation;
+        Task? previousTask;
+        CancellationTokenSource? cancellation = null;
+        Process? process = null;
+        string? segmentPath = null;
+
+        lock (_sync)
+        {
+            previousCancellation = _stallMonitorCancellation;
+            previousTask = _stallMonitorTask;
+            _stallMonitorCancellation = null;
+            _stallMonitorTask = null;
+
+            process = _process;
+            segmentPath = _activeSegmentPath;
+            if (process is not null && !string.IsNullOrWhiteSpace(segmentPath))
+            {
+                cancellation = new CancellationTokenSource();
+                _stallMonitorCancellation = cancellation;
+                _stallMonitorTask = Task.Run(() => MonitorSegmentGrowthAsync(
+                    process,
+                    segmentPath,
+                    cancellation.Token));
+            }
+        }
+
+        previousCancellation?.Cancel();
+        previousCancellation?.Dispose();
+        _ = previousTask;
+    }
+
+    private async Task StopSegmentStallMonitorAsync()
+    {
+        CancellationTokenSource? cancellation;
+        Task? task;
+
+        lock (_sync)
+        {
+            cancellation = _stallMonitorCancellation;
+            task = _stallMonitorTask;
+            _stallMonitorCancellation = null;
+            _stallMonitorTask = null;
+        }
+
+        cancellation?.Cancel();
+        if (task is not null)
+        {
+            try
+            {
+                await task;
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected while the segment is stopping.
+            }
+        }
+        cancellation?.Dispose();
+    }
+
+    private async Task MonitorSegmentGrowthAsync(
+        Process process,
+        string segmentPath,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(10), cancellationToken);
+
+            long lastSize = GetSegmentLength(segmentPath);
+            var stagnantFor = TimeSpan.Zero;
+            var pollInterval = TimeSpan.FromSeconds(2);
+
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(pollInterval, cancellationToken);
+                if (!IsCurrentRecordingSegment(process, segmentPath) || process.HasExited)
+                {
+                    return;
+                }
+
+                long currentSize = GetSegmentLength(segmentPath);
+                if (currentSize > lastSize)
+                {
+                    lastSize = currentSize;
+                    stagnantFor = TimeSpan.Zero;
+                    continue;
+                }
+
+                stagnantFor += pollInterval;
+                if (stagnantFor < TimeSpan.FromSeconds(20))
+                {
+                    continue;
+                }
+
+                RecordingError?.Invoke(
+                    this,
+                    "Recording appears to have stalled. The video preview may still be moving, but the recording file has stopped growing. Stop and restart this recording.");
+                return;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected while the segment is stopping.
+        }
+        catch
+        {
+            // Watchdog failures must not interrupt a recording session.
+        }
+    }
+
+    private bool IsCurrentRecordingSegment(Process process, string segmentPath)
+    {
+        lock (_sync)
+        {
+            return IsRecording && !_stopping && ReferenceEquals(_process, process) &&
+                string.Equals(_activeSegmentPath, segmentPath, StringComparison.Ordinal);
+        }
+    }
+
+    private static long GetSegmentLength(string segmentPath)
+    {
+        try
+        {
+            return File.Exists(segmentPath) ? new FileInfo(segmentPath).Length : 0;
+        }
+        catch
+        {
+            return 0;
         }
     }
 
