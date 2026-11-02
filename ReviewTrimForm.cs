@@ -38,6 +38,9 @@ internal sealed class ReviewTrimForm : Form
     private readonly ComboBox _trimMethod = new();
     private readonly Button _noTrim = new();
     private readonly Button _skip = new();
+    private readonly Button _blank = new();
+    private readonly Button _tvCommercial = new();
+    private readonly Button _doNotTransfer = new();
     private readonly System.Windows.Forms.Timer _playbackTimer = new();
     private CaptureHistoryItem? _selected;
     private TimeSpan _duration;
@@ -188,12 +191,13 @@ internal sealed class ReviewTrimForm : Form
 
     private Control BuildEditor()
     {
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5 };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6 };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 45));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 108));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 98));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
 
         _title.Dock = DockStyle.Fill;
         _title.ForeColor = Color.White;
@@ -297,11 +301,58 @@ internal sealed class ReviewTrimForm : Form
         operations.Controls.Add(_noTrim);
         operations.Controls.Add(_skip);
 
+        var dispositionPanel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            Padding = new Padding(0, 4, 0, 4),
+            BackColor = Color.FromArgb(45, 47, 50)
+        };
+        dispositionPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
+        dispositionPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        dispositionPanel.Controls.Add(
+            new Label
+            {
+                Text = "CLASSIFY / DO NOT TRANSFER",
+                Dock = DockStyle.Fill,
+                ForeColor = Color.Goldenrod,
+                Font = new Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
+                TextAlign = ContentAlignment.MiddleCenter
+            },
+            0,
+            0);
+
+        var dispositions = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Padding = new Padding(4, 3, 0, 0)
+        };
+        _blank.Text = "Blank";
+        _tvCommercial.Text = "TV / Commercial";
+        _doNotTransfer.Text = "Do Not Transfer";
+        ConfigureButton(_blank, _blank.Text);
+        ConfigureButton(_tvCommercial, _tvCommercial.Text);
+        ConfigureButton(_doNotTransfer, _doNotTransfer.Text);
+        _blank.BackColor = Color.FromArgb(104, 78, 42);
+        _tvCommercial.BackColor = Color.FromArgb(104, 78, 42);
+        _doNotTransfer.BackColor = Color.FromArgb(104, 58, 58);
+        _blank.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.Blank);
+        _tvCommercial.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.TvCommercial);
+        _doNotTransfer.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.DoNotTransfer);
+        dispositions.Controls.Add(_blank);
+        dispositions.Controls.Add(_tvCommercial);
+        dispositions.Controls.Add(_doNotTransfer);
+        dispositionPanel.Controls.Add(dispositions, 1, 0);
+
         layout.Controls.Add(_title, 0, 0);
         layout.Controls.Add(playerSurface, 0, 1);
         layout.Controls.Add(playback, 0, 2);
         layout.Controls.Add(trimPanel, 0, 3);
         layout.Controls.Add(operations, 0, 4);
+        layout.Controls.Add(dispositionPanel, 0, 5);
         return layout;
     }
 
@@ -863,7 +914,38 @@ internal sealed class ReviewTrimForm : Form
         }
 
         _selected.ReviewStatus = CaptureReviewStatus.CompleteNoTrimNeeded;
+        _selected.ReviewDisposition = null;
         _selected.ReviewedAt = DateTime.Now;
+        _selected.TrimMethod = null;
+        _persist();
+        AdvanceAfterSuccessfulCompletion(_selected);
+    }
+
+    private void ClassifySelected(CaptureReviewDisposition disposition)
+    {
+        if (_selected is null || _busy ||
+            _selected.ReviewStatus != CaptureReviewStatus.NeedsReview)
+        {
+            return;
+        }
+
+        string dispositionText = DispositionText(disposition);
+        if (MessageBox.Show(
+                this,
+                $"Classify this recording as {dispositionText}?\n\n" +
+                "The video file will be preserved and will not be deleted.",
+                dispositionText,
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        _selected.ReviewStatus = CaptureReviewStatus.Discarded;
+        _selected.ReviewDisposition = disposition;
+        _selected.ReviewedAt = DateTime.Now;
+        _selected.DiscardedAt = DateTime.Now;
         _selected.TrimMethod = null;
         _persist();
         AdvanceAfterSuccessfulCompletion(_selected);
@@ -947,6 +1029,7 @@ internal sealed class ReviewTrimForm : Form
     {
         CaptureHistoryItem item = request.HistoryItem;
         item.ReviewStatus = CaptureReviewStatus.CompleteTrimmed;
+        item.ReviewDisposition = null;
         item.OriginalBackupPath = result.BackupPath;
         item.OriginalDurationSeconds = request.OriginalDurationSeconds;
         item.FinalDurationSeconds = result.FinalDurationSeconds;
@@ -1078,6 +1161,9 @@ internal sealed class ReviewTrimForm : Form
         _trimMethod.Enabled = !busy;
         _noTrim.Enabled = !busy;
         _skip.Enabled = !busy;
+        _blank.Enabled = !busy;
+        _tvCommercial.Enabled = !busy;
+        _doNotTransfer.Enabled = !busy;
         _videos.Enabled = !busy;
         if (status is not null)
         {
@@ -1144,9 +1230,21 @@ internal sealed class ReviewTrimForm : Form
         {
             CaptureReviewStatus.NeedsReview => "Needs Review",
             CaptureReviewStatus.CompleteTrimmed => "Complete - Trimmed",
-            _ => "Complete - No Trim"
+            CaptureReviewStatus.CompleteNoTrimNeeded => "Complete - No Trim",
+            CaptureReviewStatus.Discarded when item.ReviewDisposition is not null =>
+                DispositionText(item.ReviewDisposition.Value),
+            _ => "Discarded"
         };
     }
+
+    private static string DispositionText(CaptureReviewDisposition disposition) =>
+        disposition switch
+        {
+            CaptureReviewDisposition.Blank => "Blank",
+            CaptureReviewDisposition.TvCommercial => "TV / Commercial",
+            CaptureReviewDisposition.DoNotTransfer => "Do Not Transfer",
+            _ => disposition.ToString()
+        };
 
     private static string FormatTime(TimeSpan value) =>
         $"{(int)value.TotalHours:00}:{value.Minutes:00}:{value.Seconds:00}.{value.Milliseconds:000}";

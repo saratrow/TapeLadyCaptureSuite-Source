@@ -56,6 +56,7 @@ internal sealed class CaptureHistoryItem
     public string OutputPath { get; set; } = string.Empty;
     public long FileSizeBytes { get; set; }
     public CaptureReviewStatus ReviewStatus { get; set; } = CaptureReviewStatus.NeedsReview;
+    public CaptureReviewDisposition? ReviewDisposition { get; set; }
     public string? OriginalBackupPath { get; set; }
     public double? OriginalDurationSeconds { get; set; }
     public double? FinalDurationSeconds { get; set; }
@@ -72,6 +73,13 @@ internal enum CaptureReviewStatus
     CompleteTrimmed,
     CompleteNoTrimNeeded,
     Discarded
+}
+
+internal enum CaptureReviewDisposition
+{
+    Blank,
+    TvCommercial,
+    DoNotTransfer
 }
 
 internal enum TrimMethod

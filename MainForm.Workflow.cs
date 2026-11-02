@@ -392,6 +392,7 @@ internal sealed partial class MainForm
         historyItem.OutputPath = savedPath;
         historyItem.FileSizeBytes = File.Exists(savedPath) ? new FileInfo(savedPath).Length : 0;
         historyItem.ReviewStatus = CaptureReviewStatus.NeedsReview;
+        historyItem.ReviewDisposition = null;
         historyItem.OriginalDurationSeconds = null;
         historyItem.FinalDurationSeconds = null;
         historyItem.TrimStartSeconds = null;
