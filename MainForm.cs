@@ -29,6 +29,10 @@ internal sealed partial class MainForm : Form
     private readonly Button _pauseButton = new();
     private readonly Button _stopButton = new();
     private readonly Button _fullScreenButton = new();
+    private readonly CheckBox _stopAfterEnabled = new();
+    private readonly NumericUpDown _stopAfterMinutes = new();
+    private readonly CheckBox _stopAfterBlankEnabled = new();
+    private readonly NumericUpDown _stopAfterBlankMinutes = new();
     private readonly Button _browseButton = new();
     private readonly ComboBox _customerText = new();
     private readonly ComboBox _projectCombo = new();
@@ -56,6 +60,19 @@ internal sealed partial class MainForm : Form
     private string? _activeRecordingTapeTitle;
     private CaptureHistoryItem? _activeRewriteHistoryItem;
     private bool _closing;
+    private bool _autoStopRequested;
+    private bool _contentDetected;
+    private DateTime? _blankStarted;
+    private DateTime? _blankPauseStarted;
+    private TimeSpan _blankPausedDuration;
+    private DateTime _lastBlankSample;
+
+    // Conservative blank-frame tuning: sample infrequently and require both
+    // low brightness and low variance so ordinary dark scenes are retained.
+    private static readonly TimeSpan BlankStartupGrace = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan BlankSampleInterval = TimeSpan.FromMilliseconds(500);
+    private const double BlankMeanLuminanceThreshold = 22;
+    private const double BlankStandardDeviationThreshold = 10;
 
     private enum CaptureUiState
     {
@@ -120,7 +137,7 @@ internal sealed partial class MainForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 104));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 82));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 66));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 94));
 
         root.Controls.Add(BuildHeader(), 0, 0);
         root.Controls.Add(BuildDeviceBar(), 0, 1);
@@ -536,10 +553,12 @@ internal sealed partial class MainForm : Form
         {
             Dock = DockStyle.Fill,
             ColumnCount = 7,
-            RowCount = 1,
+            RowCount = 2,
             Padding = new Padding(10, 8, 10, 8),
             BackColor = Color.FromArgb(25, 27, 29)
         };
+        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
 
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 160));
@@ -568,6 +587,23 @@ internal sealed partial class MainForm : Form
         panel.Controls.Add(_pauseButton, 2, 0);
         panel.Controls.Add(_stopButton, 3, 0);
 
+        var autoStopPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Margin = new Padding(0),
+            Padding = new Padding(0, 3, 0, 0)
+        };
+
+        ConfigureAutoStopControls();
+        autoStopPanel.Controls.Add(_stopAfterEnabled);
+        autoStopPanel.Controls.Add(_stopAfterMinutes);
+        autoStopPanel.Controls.Add(_stopAfterBlankEnabled);
+        autoStopPanel.Controls.Add(_stopAfterBlankMinutes);
+        panel.Controls.Add(autoStopPanel, 1, 1);
+        panel.SetColumnSpan(autoStopPanel, 4);
+
         panel.Controls.Add(
             new Label
             {
@@ -580,6 +616,36 @@ internal sealed partial class MainForm : Form
             0);
 
         return panel;
+    }
+
+    private void ConfigureAutoStopControls()
+    {
+        _stopAfterEnabled.Text = "Stop after";
+        _stopAfterEnabled.AutoSize = true;
+        _stopAfterEnabled.ForeColor = Color.WhiteSmoke;
+        _stopAfterEnabled.Margin = new Padding(0, 5, 4, 0);
+
+        ConfigureMinutesField(_stopAfterMinutes, 75);
+
+        _stopAfterBlankEnabled.Text = "Stop after blank video for";
+        _stopAfterBlankEnabled.AutoSize = true;
+        _stopAfterBlankEnabled.ForeColor = Color.WhiteSmoke;
+        _stopAfterBlankEnabled.Margin = new Padding(12, 5, 4, 0);
+
+        ConfigureMinutesField(_stopAfterBlankMinutes, 5);
+    }
+
+    private static void ConfigureMinutesField(
+        NumericUpDown field,
+        decimal defaultValue)
+    {
+        field.Minimum = 1;
+        field.Maximum = 1440;
+        field.Value = defaultValue;
+        field.Width = 58;
+        field.DecimalPlaces = 0;
+        field.Increment = 1;
+        field.Margin = new Padding(0, 2, 0, 0);
     }
 
     private static void ConfigureTransportButton(
@@ -1110,7 +1176,6 @@ internal sealed partial class MainForm : Form
             _activeRecordingCustomer = SelectedCustomer;
             _activeRecordingProject = SelectedProject;
             _activeRecordingTapeTitle = _tapeLabelText.Text;
-            _recordingStarted = DateTime.Now;
             _pausedDuration = TimeSpan.Zero;
             _pauseStarted = null;
 
@@ -1122,6 +1187,8 @@ internal sealed partial class MainForm : Form
                 audioSource,
                 outputPath);
 
+            _recordingStarted = DateTime.Now;
+            ResetAutoStopState();
             _recordingTimer.Start();
             _fileTimer.Start();
             SetUiState(CaptureUiState.Recording);
@@ -1168,6 +1235,10 @@ internal sealed partial class MainForm : Form
         {
             LockRecordingControls(true);
             _pauseStarted = DateTime.Now;
+            if (_blankStarted.HasValue)
+            {
+                _blankPauseStarted = _pauseStarted;
+            }
             await _recordingService.PauseAsync();
             SetUiState(CaptureUiState.Paused);
         }
@@ -1196,6 +1267,11 @@ internal sealed partial class MainForm : Form
             {
                 _pausedDuration += DateTime.Now - _pauseStarted.Value;
                 _pauseStarted = null;
+            }
+            if (_blankPauseStarted.HasValue)
+            {
+                _blankPausedDuration += DateTime.Now - _blankPauseStarted.Value;
+                _blankPauseStarted = null;
             }
 
             await _recordingService.ResumeAsync();
@@ -1264,6 +1340,111 @@ internal sealed partial class MainForm : Form
             LockRecordingControls(false);
             await StartSelectedPreviewAsync();
         }
+    }
+
+    private void ResetAutoStopState()
+    {
+        _autoStopRequested = false;
+        _contentDetected = false;
+        _blankStarted = null;
+        _blankPauseStarted = null;
+        _blankPausedDuration = TimeSpan.Zero;
+        _lastBlankSample = DateTime.MinValue;
+        _engineText.Text = "Waiting for picture...";
+    }
+
+    private async Task CheckAutoStopAsync()
+    {
+        if (_autoStopRequested || _captureState != CaptureUiState.Recording)
+        {
+            return;
+        }
+
+        var elapsed = GetRecordingElapsed();
+        if (_stopAfterEnabled.Checked &&
+            elapsed >= TimeSpan.FromMinutes((double)_stopAfterMinutes.Value))
+        {
+            _autoStopRequested = true;
+            await StopRecordingAsync();
+            return;
+        }
+
+        if (!_stopAfterBlankEnabled.Checked)
+        {
+            return;
+        }
+
+        if (!_contentDetected && elapsed >= BlankStartupGrace)
+        {
+            _autoStopRequested = true;
+            await StopRecordingAsync();
+            return;
+        }
+
+        if (_contentDetected && _blankStarted.HasValue &&
+            GetBlankElapsed() >=
+            TimeSpan.FromMinutes((double)_stopAfterBlankMinutes.Value))
+        {
+            _autoStopRequested = true;
+            await StopRecordingAsync();
+        }
+    }
+
+    private TimeSpan GetRecordingElapsed()
+    {
+        var now = _pauseStarted ?? DateTime.Now;
+        var elapsed = now - _recordingStarted - _pausedDuration;
+        return elapsed < TimeSpan.Zero ? TimeSpan.Zero : elapsed;
+    }
+
+    private void UpdateAutoStopStatus()
+    {
+        if (_captureState is not CaptureUiState.Recording
+            and not CaptureUiState.Paused
+            and not CaptureUiState.Finalizing)
+        {
+            return;
+        }
+
+        if (!_stopAfterBlankEnabled.Checked)
+        {
+            _engineText.Text = "Auto stop: blank monitoring off";
+            return;
+        }
+
+        if (!_contentDetected)
+        {
+            _engineText.Text = $"Waiting for picture... (blank startup grace: {FormatDuration(BlankStartupGrace)})";
+            return;
+        }
+
+        if (_blankStarted is null)
+        {
+            _engineText.Text = "Blank monitoring active";
+            return;
+        }
+
+        var blankElapsed = GetBlankElapsed();
+        var threshold = TimeSpan.FromMinutes((double)_stopAfterBlankMinutes.Value);
+        _engineText.Text =
+            $"Blank: {FormatDuration(blankElapsed)} / {FormatDuration(threshold)}";
+    }
+
+    private static string FormatDuration(TimeSpan duration)
+    {
+        return $"{(int)duration.TotalHours:00}:{duration.Minutes:00}:{duration.Seconds:00}";
+    }
+
+    private TimeSpan GetBlankElapsed()
+    {
+        if (!_blankStarted.HasValue)
+        {
+            return TimeSpan.Zero;
+        }
+
+        var now = _blankPauseStarted ?? DateTime.Now;
+        var elapsed = now - _blankStarted.Value - _blankPausedDuration;
+        return elapsed < TimeSpan.Zero ? TimeSpan.Zero : elapsed;
     }
 
     private string BuildOutputPath()
@@ -1516,16 +1697,11 @@ internal sealed partial class MainForm : Form
             return;
         }
 
-        var now = _pauseStarted ?? DateTime.Now;
-        var elapsed = now - _recordingStarted - _pausedDuration;
+        var elapsed = GetRecordingElapsed();
 
-        if (elapsed < TimeSpan.Zero)
-        {
-            elapsed = TimeSpan.Zero;
-        }
-
-        _timerText.Text =
-            $"{(int)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}";
+        _timerText.Text = FormatDuration(elapsed);
+        UpdateAutoStopStatus();
+        _ = CheckAutoStopAsync();
     }
 
     private void UpdateRecordingStatistics()
@@ -1576,6 +1752,7 @@ internal sealed partial class MainForm : Form
                 _stopButton.Enabled = false;
                 _pauseButton.Text = "Ⅱ  PAUSE";
                 _timerText.Text = "00:00:00";
+                _engineText.Text = string.Empty;
                 break;
 
             case CaptureUiState.Preview:
@@ -1594,6 +1771,7 @@ internal sealed partial class MainForm : Form
                 _pauseButton.Enabled = true;
                 _stopButton.Enabled = true;
                 _pauseButton.Text = "Ⅱ  PAUSE";
+                UpdateAutoStopStatus();
                 break;
 
             case CaptureUiState.Paused:
@@ -1603,6 +1781,7 @@ internal sealed partial class MainForm : Form
                 _pauseButton.Enabled = true;
                 _stopButton.Enabled = true;
                 _pauseButton.Text = "▶  RESUME";
+                UpdateAutoStopStatus();
                 break;
 
             case CaptureUiState.Finalizing:
@@ -1611,6 +1790,7 @@ internal sealed partial class MainForm : Form
                 _recordButton.Enabled = false;
                 _pauseButton.Enabled = false;
                 _stopButton.Enabled = false;
+                _engineText.Text = "Finalizing recording...";
                 break;
         }
 
@@ -1630,6 +1810,10 @@ internal sealed partial class MainForm : Form
         _nextUnlabeledButton.Enabled = !sessionActive;
         _saveFolderText.Enabled = !sessionActive;
         _browseButton.Enabled = !sessionActive;
+        _stopAfterEnabled.Enabled = !sessionActive;
+        _stopAfterMinutes.Enabled = !sessionActive;
+        _stopAfterBlankEnabled.Enabled = !sessionActive;
+        _stopAfterBlankMinutes.Enabled = !sessionActive;
         SetWorkflowEditingEnabled(!sessionActive);
     }
 
@@ -1690,6 +1874,11 @@ internal sealed partial class MainForm : Form
 
         SafeBeginInvoke(() =>
         {
+            if (_captureState == CaptureUiState.Recording)
+            {
+                UpdateBlankDetection(frame);
+            }
+
             var old = _previewBox.Image;
             _previewBox.Image = frame;
             old?.Dispose();
@@ -1704,6 +1893,57 @@ internal sealed partial class MainForm : Form
                 fullOld?.Dispose();
             }
         });
+    }
+
+    private void UpdateBlankDetection(Bitmap frame)
+    {
+        var now = DateTime.Now;
+        if (now - _lastBlankSample < BlankSampleInterval)
+        {
+            return;
+        }
+
+        _lastBlankSample = now;
+        var sampleStep = Math.Max(8, Math.Min(frame.Width, frame.Height) / 40);
+        double sum = 0;
+        double sumSquares = 0;
+        var count = 0;
+
+        for (var y = 0; y < frame.Height; y += sampleStep)
+        {
+            for (var x = 0; x < frame.Width; x += sampleStep)
+            {
+                var color = frame.GetPixel(x, y);
+                var luminance = (0.2126 * color.R) +
+                    (0.7152 * color.G) +
+                    (0.0722 * color.B);
+                sum += luminance;
+                sumSquares += luminance * luminance;
+                count++;
+            }
+        }
+
+        if (count == 0)
+        {
+            return;
+        }
+
+        var mean = sum / count;
+        var variance = Math.Max(0, (sumSquares / count) - (mean * mean));
+        var isBlank = mean <= BlankMeanLuminanceThreshold &&
+            Math.Sqrt(variance) <= BlankStandardDeviationThreshold;
+
+        if (!isBlank)
+        {
+            _contentDetected = true;
+            _blankStarted = null;
+        }
+        else if (_contentDetected && _blankStarted is null)
+        {
+            _blankStarted = now;
+        }
+
+        UpdateAutoStopStatus();
     }
 
     private void ClearPreviewImage()
