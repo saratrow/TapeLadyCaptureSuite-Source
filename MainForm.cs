@@ -29,6 +29,8 @@ internal sealed partial class MainForm : Form
     private readonly Button _pauseButton = new();
     private readonly Button _stopButton = new();
     private readonly Button _fullScreenButton = new();
+    private readonly Button _reviewTrimButton = new();
+    private readonly PictureBox _logoBox = new();
     private readonly CheckBox _stopAfterEnabled = new();
     private readonly NumericUpDown _stopAfterMinutes = new();
     private readonly CheckBox _stopAfterBlankEnabled = new();
@@ -89,6 +91,7 @@ internal sealed partial class MainForm : Form
             or CaptureUiState.Paused or CaptureUiState.Finalizing);
         Text = "Tape Lady Capture Suite";
         StartPosition = FormStartPosition.CenterScreen;
+        WindowState = FormWindowState.Maximized;
         MinimumSize = new Size(1280, 780);
         Size = new Size(1580, 900);
         BackColor = Color.FromArgb(34, 36, 39);
@@ -146,38 +149,7 @@ internal sealed partial class MainForm : Form
         root.Controls.Add(BuildStatusBar(), 0, 4);
         root.Controls.Add(BuildTransportBar(), 0, 5);
 
-        var split = new SplitContainer
-        {
-            Dock = DockStyle.Fill,
-            Orientation = Orientation.Vertical,
-            SplitterWidth = 6,
-            FixedPanel = FixedPanel.Panel2,
-            BackColor = Color.FromArgb(20, 21, 23)
-        };
-
-        split.Panel1.Controls.Add(root);
-        split.Panel2.Controls.Add(BuildWorkflowPanel());
-        Controls.Add(split);
-
-        // A SplitContainer is created at a very small default width. Setting a
-        // large Panel2MinSize before it has been laid out can crash the app at
-        // startup. Apply the production-width layout only after the form exists.
-        void ApplyWorkflowPanelWidth()
-        {
-            if (split.ClientSize.Width < 800)
-            {
-                return;
-            }
-
-            const int workflowWidth = 385;
-            split.Panel2MinSize = 360;
-            var desired = split.ClientSize.Width - workflowWidth;
-            var maximum = split.ClientSize.Width - split.Panel2MinSize - split.SplitterWidth;
-            split.SplitterDistance = Math.Clamp(desired, split.Panel1MinSize, maximum);
-        }
-
-        Shown += (_, _) => ApplyWorkflowPanelWidth();
-        split.Resize += (_, _) => ApplyWorkflowPanelWidth();
+        Controls.Add(root);
     }
 
     private Control BuildHeader()
@@ -189,28 +161,70 @@ internal sealed partial class MainForm : Form
             Padding = new Padding(18, 10, 18, 10)
         };
 
-        var title = new Label
-        {
-            AutoSize = true,
-            Text = "TAPE LADY",
-            Font = new Font("Segoe UI Semibold", 22F, FontStyle.Bold),
-            ForeColor = Color.White,
-            Location = new Point(18, 7)
-        };
+        using var sourceLogo = LoadCaptureSuiteLogo();
+        _logoBox.Image = new Bitmap(sourceLogo);
+        _logoBox.SizeMode = PictureBoxSizeMode.Zoom;
+        _logoBox.BackColor = Color.Transparent;
+        _logoBox.Size = new Size(330, 60);
+        _logoBox.Location = new Point(18, 8);
+        _logoBox.Anchor = AnchorStyles.Left | AnchorStyles.Top;
 
-        var subtitle = new Label
+        var station = new Label
         {
             AutoSize = true,
-            Text = "CAPTURE SUITE",
-            Font = new Font("Segoe UI", 10F, FontStyle.Bold),
+            Text = $"Capture Station: {Environment.MachineName}",
             ForeColor = Color.Silver,
-            Location = new Point(21, 43)
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            Location = new Point(0, 14)
         };
 
-        panel.Controls.Add(title);
-        panel.Controls.Add(subtitle);
+        station.Left = panel.ClientSize.Width - station.Width - 190;
+
+        ConfigureSmallButton(_reviewTrimButton, "Review & Trim");
+        _reviewTrimButton.Dock = DockStyle.None;
+        _reviewTrimButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _reviewTrimButton.Size = new Size(150, 34);
+        _reviewTrimButton.Location = new Point(panel.ClientSize.Width - 168, 18);
+
+        panel.Controls.Add(_logoBox);
+        panel.Controls.Add(station);
+        panel.Controls.Add(_reviewTrimButton);
+
+        panel.Resize += (_, _) =>
+        {
+            station.Left = panel.ClientSize.Width - station.Width - 190;
+            _reviewTrimButton.Left = panel.ClientSize.Width - _reviewTrimButton.Width - 18;
+        };
 
         return panel;
+    }
+
+    private static Bitmap LoadCaptureSuiteLogo()
+    {
+        var fileName = Path.Combine("Assets", "TapeLadyCaptureSuiteLogo.png");
+        var candidates = new List<string>
+        {
+            Path.Combine(AppContext.BaseDirectory, fileName),
+            Path.Combine(Directory.GetCurrentDirectory(), fileName)
+        };
+
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        for (var level = 0; level < 5 && directory.Parent is not null; level++)
+        {
+            directory = directory.Parent;
+            candidates.Add(Path.Combine(directory.FullName, fileName));
+        }
+
+        var path = candidates.FirstOrDefault(File.Exists);
+        if (path is null)
+        {
+            throw new FileNotFoundException(
+                "The TLCS header logo was not found at Assets\\TapeLadyCaptureSuiteLogo.png.",
+                fileName);
+        }
+
+        using var image = Image.FromFile(path);
+        return new Bitmap(image);
     }
 
     private Control BuildDeviceBar()
@@ -283,7 +297,7 @@ internal sealed partial class MainForm : Form
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 64));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 64));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 130));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 190));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 62));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
@@ -311,7 +325,6 @@ internal sealed partial class MainForm : Form
         panel.Controls.Add(_customerText, 1, 1);
         panel.Controls.Add(_projectCombo, 3, 1);
         panel.Controls.Add(_tapeLabelText, 5, 1);
-        panel.Controls.Add(_nextUnlabeledButton, 6, 1);
 
         ConfigureSmallButton(_manageCustomersButton, "Customers / Projects");
         ConfigureSmallButton(_browseButton, "Browse...");
@@ -319,8 +332,10 @@ internal sealed partial class MainForm : Form
 
         AddJobLabel(panel, "Save Folder", 0);
         panel.Controls.Add(_saveFolderText, 0, 3);
-        panel.SetColumnSpan(_saveFolderText, 7);
+        panel.SetColumnSpan(_saveFolderText, 6);
         panel.Controls.Add(_browseButton, 7, 3);
+
+        panel.SetColumnSpan(_tapeLabelText, 2);
 
         return panel;
     }
@@ -565,7 +580,7 @@ internal sealed partial class MainForm : Form
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 135));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 135));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 125));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 180));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 15));
 
         ConfigureTransportButton(
@@ -599,8 +614,10 @@ internal sealed partial class MainForm : Form
         ConfigureAutoStopControls();
         autoStopPanel.Controls.Add(_stopAfterEnabled);
         autoStopPanel.Controls.Add(_stopAfterMinutes);
+        autoStopPanel.Controls.Add(CreateAutoStopUnitLabel());
         autoStopPanel.Controls.Add(_stopAfterBlankEnabled);
         autoStopPanel.Controls.Add(_stopAfterBlankMinutes);
+        autoStopPanel.Controls.Add(CreateAutoStopUnitLabel());
         panel.Controls.Add(autoStopPanel, 1, 1);
         panel.SetColumnSpan(autoStopPanel, 4);
 
@@ -616,6 +633,17 @@ internal sealed partial class MainForm : Form
             0);
 
         return panel;
+    }
+
+    private static Label CreateAutoStopUnitLabel()
+    {
+        return new Label
+        {
+            Text = "min",
+            AutoSize = true,
+            ForeColor = Color.Silver,
+            Margin = new Padding(2, 6, 0, 0)
+        };
     }
 
     private void ConfigureAutoStopControls()
@@ -727,6 +755,7 @@ internal sealed partial class MainForm : Form
         _recordButton.Click += async (_, _) => await BeginRecordingAsync();
         _pauseButton.Click += async (_, _) => await TogglePauseAsync();
         _stopButton.Click += async (_, _) => await StopRecordingAsync();
+        _reviewTrimButton.Click += (_, _) => ShowReviewVideos();
         _fullScreenButton.Click += (_, _) => ShowFullScreenPreview();
         _browseButton.Click += (_, _) => BrowseForSaveFolder();
         _manageCustomersButton.Click += (_, _) => ShowCustomerProjectManager();
@@ -1316,6 +1345,7 @@ internal sealed partial class MainForm : Form
 
             var savedPath = await _recordingService.StopSessionAsync();
             _activeOutputPath = savedPath;
+            _tapeLabelText.Clear();
             UpdateRecordingStatistics();
             CompleteActiveQueueItem(savedPath);
         }
@@ -1810,6 +1840,7 @@ internal sealed partial class MainForm : Form
         _nextUnlabeledButton.Enabled = !sessionActive;
         _saveFolderText.Enabled = !sessionActive;
         _browseButton.Enabled = !sessionActive;
+        _reviewTrimButton.Enabled = !sessionActive;
         _stopAfterEnabled.Enabled = !sessionActive;
         _stopAfterMinutes.Enabled = !sessionActive;
         _stopAfterBlankEnabled.Enabled = !sessionActive;

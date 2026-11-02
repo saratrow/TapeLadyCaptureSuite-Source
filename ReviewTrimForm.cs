@@ -72,6 +72,7 @@ internal sealed class ReviewTrimForm : Form
 
         Text = "Tape Lady - Review & Trim";
         StartPosition = FormStartPosition.CenterParent;
+        WindowState = FormWindowState.Maximized;
         MinimumSize = new Size(1180, 720);
         Size = new Size(1420, 880);
         BackColor = Color.FromArgb(34, 36, 39);
