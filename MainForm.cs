@@ -32,8 +32,10 @@ internal sealed partial class MainForm : Form
     private readonly Button _reviewTrimButton = new();
     private readonly PictureBox _logoBox = new();
     private readonly CheckBox _stopAfterEnabled = new();
+    private readonly NumericUpDown _stopAfterHours = new();
     private readonly NumericUpDown _stopAfterMinutes = new();
     private readonly CheckBox _stopAfterBlankEnabled = new();
+    private readonly NumericUpDown _stopAfterBlankHours = new();
     private readonly NumericUpDown _stopAfterBlankMinutes = new();
     private readonly Button _browseButton = new();
     private readonly ComboBox _customerText = new();
@@ -613,11 +615,15 @@ internal sealed partial class MainForm : Form
 
         ConfigureAutoStopControls();
         autoStopPanel.Controls.Add(_stopAfterEnabled);
+        autoStopPanel.Controls.Add(_stopAfterHours);
+        autoStopPanel.Controls.Add(CreateAutoStopUnitLabel("hr"));
         autoStopPanel.Controls.Add(_stopAfterMinutes);
-        autoStopPanel.Controls.Add(CreateAutoStopUnitLabel());
+        autoStopPanel.Controls.Add(CreateAutoStopUnitLabel("min"));
         autoStopPanel.Controls.Add(_stopAfterBlankEnabled);
+        autoStopPanel.Controls.Add(_stopAfterBlankHours);
+        autoStopPanel.Controls.Add(CreateAutoStopUnitLabel("hr"));
         autoStopPanel.Controls.Add(_stopAfterBlankMinutes);
-        autoStopPanel.Controls.Add(CreateAutoStopUnitLabel());
+        autoStopPanel.Controls.Add(CreateAutoStopUnitLabel("min"));
         panel.Controls.Add(autoStopPanel, 1, 1);
         panel.SetColumnSpan(autoStopPanel, 4);
 
@@ -635,11 +641,11 @@ internal sealed partial class MainForm : Form
         return panel;
     }
 
-    private static Label CreateAutoStopUnitLabel()
+    private static Label CreateAutoStopUnitLabel(string unit)
     {
         return new Label
         {
-            Text = "min",
+            Text = unit,
             AutoSize = true,
             ForeColor = Color.Silver,
             Margin = new Padding(2, 6, 0, 0)
@@ -653,27 +659,64 @@ internal sealed partial class MainForm : Form
         _stopAfterEnabled.ForeColor = Color.WhiteSmoke;
         _stopAfterEnabled.Margin = new Padding(0, 5, 4, 0);
 
-        ConfigureMinutesField(_stopAfterMinutes, 75);
+        ConfigureDurationField(_stopAfterHours, 1, 12);
+        ConfigureDurationField(_stopAfterMinutes, 15, 59);
 
         _stopAfterBlankEnabled.Text = "Stop after blank video for";
         _stopAfterBlankEnabled.AutoSize = true;
         _stopAfterBlankEnabled.ForeColor = Color.WhiteSmoke;
         _stopAfterBlankEnabled.Margin = new Padding(12, 5, 4, 0);
 
-        ConfigureMinutesField(_stopAfterBlankMinutes, 5);
+        ConfigureDurationField(_stopAfterBlankHours, 0, 12);
+        ConfigureDurationField(_stopAfterBlankMinutes, 5, 59);
+
+        _stopAfterEnabled.CheckedChanged += (_, _) =>
+            EnsureMinimumAutoStopDuration(
+                _stopAfterEnabled,
+                _stopAfterHours,
+                _stopAfterMinutes);
+        _stopAfterBlankEnabled.CheckedChanged += (_, _) =>
+            EnsureMinimumAutoStopDuration(
+                _stopAfterBlankEnabled,
+                _stopAfterBlankHours,
+                _stopAfterBlankMinutes);
+        _stopAfterHours.ValueChanged += (_, _) =>
+            EnsureMinimumAutoStopDuration(
+                _stopAfterEnabled,
+                _stopAfterHours,
+                _stopAfterMinutes);
+        _stopAfterMinutes.ValueChanged += (_, _) =>
+            EnsureMinimumAutoStopDuration(
+                _stopAfterEnabled,
+                _stopAfterHours,
+                _stopAfterMinutes);
+        _stopAfterBlankHours.ValueChanged += (_, _) =>
+            EnsureMinimumAutoStopDuration(
+                _stopAfterBlankEnabled,
+                _stopAfterBlankHours,
+                _stopAfterBlankMinutes);
+        _stopAfterBlankMinutes.ValueChanged += (_, _) =>
+            EnsureMinimumAutoStopDuration(
+                _stopAfterBlankEnabled,
+                _stopAfterBlankHours,
+                _stopAfterBlankMinutes);
     }
 
-    private static void ConfigureMinutesField(
+    private static void ConfigureDurationField(
         NumericUpDown field,
-        decimal defaultValue)
+        decimal defaultValue,
+        decimal maximum)
     {
-        field.Minimum = 1;
-        field.Maximum = 1440;
+        field.Minimum = 0;
+        field.Maximum = maximum;
         field.Value = defaultValue;
-        field.Width = 58;
+        field.Width = 42;
         field.DecimalPlaces = 0;
         field.Increment = 1;
+        field.TextAlign = HorizontalAlignment.Center;
         field.Margin = new Padding(0, 2, 0, 0);
+        field.ValueChanged += (_, _) => field.Text = field.Value.ToString("00");
+        field.Text = field.Value.ToString("00");
     }
 
     private static void ConfigureTransportButton(
@@ -1392,7 +1435,7 @@ internal sealed partial class MainForm : Form
 
         var elapsed = GetRecordingElapsed();
         if (_stopAfterEnabled.Checked &&
-            elapsed >= TimeSpan.FromMinutes((double)_stopAfterMinutes.Value))
+            elapsed >= TimeSpan.FromMinutes(GetStopAfterMinutes()))
         {
             _autoStopRequested = true;
             await StopRecordingAsync();
@@ -1413,7 +1456,7 @@ internal sealed partial class MainForm : Form
 
         if (_contentDetected && _blankStarted.HasValue &&
             GetBlankElapsed() >=
-            TimeSpan.FromMinutes((double)_stopAfterBlankMinutes.Value))
+            TimeSpan.FromMinutes(GetBlankStopAfterMinutes()))
         {
             _autoStopRequested = true;
             await StopRecordingAsync();
@@ -1455,7 +1498,7 @@ internal sealed partial class MainForm : Form
         }
 
         var blankElapsed = GetBlankElapsed();
-        var threshold = TimeSpan.FromMinutes((double)_stopAfterBlankMinutes.Value);
+        var threshold = TimeSpan.FromMinutes(GetBlankStopAfterMinutes());
         _engineText.Text =
             $"Blank: {FormatDuration(blankElapsed)} / {FormatDuration(threshold)}";
     }
@@ -1475,6 +1518,30 @@ internal sealed partial class MainForm : Form
         var now = _blankPauseStarted ?? DateTime.Now;
         var elapsed = now - _blankStarted.Value - _blankPausedDuration;
         return elapsed < TimeSpan.Zero ? TimeSpan.Zero : elapsed;
+    }
+
+    private int GetStopAfterMinutes() =>
+        GetTotalMinutes(_stopAfterHours, _stopAfterMinutes);
+
+    private int GetBlankStopAfterMinutes() =>
+        GetTotalMinutes(_stopAfterBlankHours, _stopAfterBlankMinutes);
+
+    private static int GetTotalMinutes(
+        NumericUpDown hours,
+        NumericUpDown minutes)
+    {
+        return checked((int)(hours.Value * 60 + minutes.Value));
+    }
+
+    private static void EnsureMinimumAutoStopDuration(
+        CheckBox enabled,
+        NumericUpDown hours,
+        NumericUpDown minutes)
+    {
+        if (enabled.Checked && hours.Value == 0 && minutes.Value == 0)
+        {
+            minutes.Value = 1;
+        }
     }
 
     private string BuildOutputPath()
@@ -1842,8 +1909,10 @@ internal sealed partial class MainForm : Form
         _browseButton.Enabled = !sessionActive;
         _reviewTrimButton.Enabled = !sessionActive;
         _stopAfterEnabled.Enabled = !sessionActive;
+        _stopAfterHours.Enabled = !sessionActive;
         _stopAfterMinutes.Enabled = !sessionActive;
         _stopAfterBlankEnabled.Enabled = !sessionActive;
+        _stopAfterBlankHours.Enabled = !sessionActive;
         _stopAfterBlankMinutes.Enabled = !sessionActive;
         SetWorkflowEditingEnabled(!sessionActive);
     }
