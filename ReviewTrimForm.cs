@@ -200,13 +200,12 @@ internal sealed class ReviewTrimForm : Form
 
     private Control BuildEditor()
     {
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 6 };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5 };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 45));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 108));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 98));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
 
         _title.Dock = DockStyle.Fill;
         _title.ForeColor = Color.White;
@@ -302,66 +301,40 @@ internal sealed class ReviewTrimForm : Form
         ConfigureButton(_saveTrim, _saveTrim.Text);
         ConfigureButton(_noTrim, _noTrim.Text);
         ConfigureButton(_skip, _skip.Text);
+        _saveTrim.Width = 90;
+        _noTrim.Width = 120;
+        _skip.Width = 100;
         _saveTrim.Click += async (_, _) => await SaveTrimAsync();
         _noTrim.Click += (_, _) => MarkNoTrimNeeded();
         _skip.Click += (_, _) => SkipForNow();
-        operations.Controls.Add(_trimMethod);
-        operations.Controls.Add(_saveTrim);
-        operations.Controls.Add(_noTrim);
-        operations.Controls.Add(_skip);
-
-        var dispositionPanel = new TableLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            ColumnCount = 2,
-            RowCount = 1,
-            Padding = new Padding(0, 4, 0, 4),
-            BackColor = Color.FromArgb(45, 47, 50)
-        };
-        dispositionPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
-        dispositionPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        dispositionPanel.Controls.Add(
-            new Label
-            {
-                Text = "CLASSIFY / DO NOT TRANSFER",
-                Dock = DockStyle.Fill,
-                ForeColor = Color.Goldenrod,
-                Font = new Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
-                TextAlign = ContentAlignment.MiddleCenter
-            },
-            0,
-            0);
-
-        var dispositions = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            Padding = new Padding(4, 3, 0, 0)
-        };
         _blank.Text = "Blank";
         _tvCommercial.Text = "TV / Commercial";
         _doNotTransfer.Text = "Do Not Transfer";
         ConfigureButton(_blank, _blank.Text);
         ConfigureButton(_tvCommercial, _tvCommercial.Text);
         ConfigureButton(_doNotTransfer, _doNotTransfer.Text);
+        _blank.Width = 78;
+        _tvCommercial.Width = 126;
+        _doNotTransfer.Width = 126;
         _blank.BackColor = Color.FromArgb(104, 78, 42);
         _tvCommercial.BackColor = Color.FromArgb(104, 78, 42);
         _doNotTransfer.BackColor = Color.FromArgb(104, 58, 58);
         _blank.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.Blank);
         _tvCommercial.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.TvCommercial);
         _doNotTransfer.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.DoNotTransfer);
-        dispositions.Controls.Add(_blank);
-        dispositions.Controls.Add(_tvCommercial);
-        dispositions.Controls.Add(_doNotTransfer);
-        dispositionPanel.Controls.Add(dispositions, 1, 0);
+        operations.Controls.Add(_trimMethod);
+        operations.Controls.Add(_saveTrim);
+        operations.Controls.Add(_noTrim);
+        operations.Controls.Add(_skip);
+        operations.Controls.Add(_blank);
+        operations.Controls.Add(_tvCommercial);
+        operations.Controls.Add(_doNotTransfer);
 
         layout.Controls.Add(_title, 0, 0);
         layout.Controls.Add(playerSurface, 0, 1);
         layout.Controls.Add(playback, 0, 2);
         layout.Controls.Add(trimPanel, 0, 3);
         layout.Controls.Add(operations, 0, 4);
-        layout.Controls.Add(dispositionPanel, 0, 5);
         return layout;
     }
 
