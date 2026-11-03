@@ -6,6 +6,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <ApplicationIcon>Assets\TapeLadyCaptureSuite.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>TapeLadyCaptureSuite</AssemblyName>
     <RootNamespace>TapeLadyCaptureSuite</RootNamespace>
