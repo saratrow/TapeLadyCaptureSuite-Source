@@ -15,6 +15,7 @@ internal sealed class ReviewTrimForm : Form
     private readonly SplitContainer _reviewSplit = new();
     private readonly ListView _videos = new();
     private readonly ComboBox _filter = new();
+    private readonly Button _cleanOriginalsButton = new();
     private readonly WindowsMediaPlayerHost _player = new();
     private readonly PictureBox _scrubFrame = new();
     private readonly Panel _wmpSurface = new();
@@ -149,7 +150,9 @@ internal sealed class ReviewTrimForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
 
-        var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+        var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2 };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
         header.RowStyles.Add(new RowStyle(SizeType.Absolute, 27));
         header.RowStyles.Add(new RowStyle(SizeType.Absolute, 27));
         header.Controls.Add(new Label
@@ -168,6 +171,12 @@ internal sealed class ReviewTrimForm : Form
         _filter.ForeColor = Color.WhiteSmoke;
         _filter.SelectedIndexChanged += (_, _) => RefreshVideoList();
         header.Controls.Add(_filter, 0, 1);
+
+        ConfigureButton(_cleanOriginalsButton, "Clean Originals");
+        _cleanOriginalsButton.Dock = DockStyle.Fill;
+        _cleanOriginalsButton.Click += (_, _) => CleanOriginals();
+        header.Controls.Add(_cleanOriginalsButton, 1, 0);
+        header.SetRowSpan(_cleanOriginalsButton, 2);
 
         ConfigureList(_videos);
         _videos.Columns.Add("Status", 86);
@@ -1164,6 +1173,7 @@ internal sealed class ReviewTrimForm : Form
         _blank.Enabled = !busy;
         _tvCommercial.Enabled = !busy;
         _doNotTransfer.Enabled = !busy;
+        _cleanOriginalsButton.Enabled = !busy;
         _videos.Enabled = !busy;
         if (status is not null)
         {
@@ -1181,6 +1191,194 @@ internal sealed class ReviewTrimForm : Form
         _title.Text = $"{_selected.Customer} - {_selected.TapeLabel} ({StatusText(_selected)})";
         _trimStart.Text = FormatTime(_markerPhase == MarkerEditPhase.FindingStart ? _selectedTimelinePosition : _start);
         _trimEnd.Text = FormatTime(_markerPhase == MarkerEditPhase.FindingEnd ? _selectedTimelinePosition : _end);
+    }
+
+    private void CleanOriginals()
+    {
+        const int retentionDays = 14;
+        DateTime reviewedCutoff = DateTime.Now.AddDays(-retentionDays);
+        DateTime cutoffUtc = DateTime.UtcNow.AddDays(-retentionDays);
+        List<OriginalCleanupCandidate> eligible = _historyItems
+            .Select(item => TryGetCleanupCandidate(item, reviewedCutoff, cutoffUtc, out var candidate)
+                ? candidate
+                : (OriginalCleanupCandidate?)null)
+            .Where(candidate => candidate.HasValue)
+            .Select(candidate => candidate!.Value)
+            .ToList();
+
+        if (eligible.Count == 0)
+        {
+            MessageBox.Show(
+                this,
+                "No original backup files are currently eligible for cleanup.",
+                "Clean Originals",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return;
+        }
+
+        long eligibleBytes = eligible.Sum(candidate => candidate.Length);
+        var confirmation = string.Join(
+            Environment.NewLine + Environment.NewLine,
+            $"Clean {eligible.Count} original backup file{(eligible.Count == 1 ? string.Empty : "s")} older than {retentionDays} days?",
+            $"Space to reclaim: {FormatFileSize(eligibleBytes)}",
+            "These are the pre-trim originals. After deletion, those recordings cannot be re-trimmed from the original capture.",
+            "The final trimmed MP4 files will NOT be deleted.",
+            "Continue?");
+
+        if (MessageBox.Show(
+                this,
+                confirmation,
+                "Confirm Originals Cleanup",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        int removed = 0;
+        int skipped = 0;
+        int failed = 0;
+        long reclaimedBytes = 0;
+
+        foreach (OriginalCleanupCandidate candidate in eligible)
+        {
+            if (!TryGetCleanupCandidate(
+                    candidate.Item,
+                    reviewedCutoff,
+                    cutoffUtc,
+                    out OriginalCleanupCandidate currentCandidate))
+            {
+                skipped++;
+                continue;
+            }
+
+            try
+            {
+                File.Delete(currentCandidate.BackupPath);
+                if (File.Exists(currentCandidate.BackupPath))
+                {
+                    failed++;
+                    continue;
+                }
+
+                candidate.Item.OriginalBackupPath = null;
+                removed++;
+                reclaimedBytes += currentCandidate.Length;
+            }
+            catch
+            {
+                failed++;
+            }
+        }
+
+        if (removed > 0)
+        {
+            _persist();
+        }
+
+        RefreshVideoList();
+        MessageBox.Show(
+            this,
+            string.Join(
+                Environment.NewLine,
+                "Originals cleanup complete.",
+                string.Empty,
+                $"Removed: {removed}",
+                $"Space reclaimed: {FormatFileSize(reclaimedBytes)}",
+                $"Skipped: {skipped}",
+                $"Failed: {failed}"),
+            "Clean Originals",
+            MessageBoxButtons.OK,
+            failed == 0 ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+    }
+
+    private static bool TryGetCleanupCandidate(
+        CaptureHistoryItem item,
+        DateTime reviewedCutoff,
+        DateTime cutoffUtc,
+        out OriginalCleanupCandidate candidate)
+    {
+        candidate = default;
+
+        if (item.ReviewStatus != CaptureReviewStatus.CompleteTrimmed ||
+            item.TrimMethod is null ||
+            string.IsNullOrWhiteSpace(item.OriginalBackupPath) ||
+            string.IsNullOrWhiteSpace(item.OutputPath) ||
+            !item.ReviewedAt.HasValue ||
+            item.ReviewedAt.Value > reviewedCutoff)
+        {
+            return false;
+        }
+
+        try
+        {
+            string backupPath = Path.GetFullPath(item.OriginalBackupPath);
+            string outputPath = Path.GetFullPath(item.OutputPath);
+            if (string.Equals(backupPath, outputPath, StringComparison.OrdinalIgnoreCase) ||
+                !File.Exists(backupPath) ||
+                !File.Exists(outputPath))
+            {
+                return false;
+            }
+
+            string? outputDirectory = Path.GetDirectoryName(outputPath);
+            if (string.IsNullOrWhiteSpace(outputDirectory))
+            {
+                return false;
+            }
+
+            string originalsDirectory = Path.GetFullPath(
+                Path.Combine(outputDirectory, "Originals"));
+            if (!IsPathWithinDirectory(backupPath, originalsDirectory) ||
+                HasReparsePoint(backupPath) ||
+                HasReparsePoint(originalsDirectory))
+            {
+                return false;
+            }
+
+            var backupInfo = new FileInfo(backupPath);
+            if (backupInfo.LastWriteTimeUtc > cutoffUtc)
+            {
+                return false;
+            }
+
+            candidate = new OriginalCleanupCandidate(item, backupPath, backupInfo.Length);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsPathWithinDirectory(string filePath, string directoryPath)
+    {
+        string normalizedDirectory = directoryPath.TrimEnd(
+            Path.DirectorySeparatorChar,
+            Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return filePath.StartsWith(normalizedDirectory, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool HasReparsePoint(string path)
+    {
+        return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+    }
+
+    private static string FormatFileSize(long bytes)
+    {
+        if (bytes < 1024 * 1024)
+        {
+            return $"{bytes / 1024d:0.0} KB";
+        }
+
+        if (bytes < 1024L * 1024 * 1024)
+        {
+            return $"{bytes / 1024d / 1024d:0.0} MB";
+        }
+
+        return $"{bytes / 1024d / 1024d / 1024d:0.00} GB";
     }
 
     private void UpdatePlayButton() => _play.Text = _isPlaying ? "Pause" : "Play";
@@ -1248,6 +1446,11 @@ internal sealed class ReviewTrimForm : Form
 
     private static string FormatTime(TimeSpan value) =>
         $"{(int)value.TotalHours:00}:{value.Minutes:00}:{value.Seconds:00}.{value.Milliseconds:000}";
+
+    private readonly record struct OriginalCleanupCandidate(
+        CaptureHistoryItem Item,
+        string BackupPath,
+        long Length);
 
     private readonly record struct ScrubFrameRequest(TimeSpan Target, bool Accurate, bool LatestPreviewOnly);
 
