@@ -160,9 +160,7 @@ internal sealed class ProjectDeliveryForm : Form
             $"Project: {_project.DisplayName}\n" +
             $"Finished videos: {plan.Candidates.Count}\n" +
             $"Total delivery size: {ProjectDeliveryService.FormatSize(plan.PayloadBytes)}" +
-            (_project.DeliveredAt.HasValue
-                ? $"\nPreviously delivered: {_project.DeliveredAt.Value:g}"
-                : string.Empty);
+            GetDeliveryStatusText();
 
         _driveCombo.BeginUpdate();
         _driveCombo.Items.Clear();
@@ -203,6 +201,21 @@ internal sealed class ProjectDeliveryForm : Form
         }
 
         UpdateDriveDetails();
+    }
+
+    private string GetDeliveryStatusText()
+    {
+        if (!_project.DeliveredAt.HasValue)
+        {
+            return string.Empty;
+        }
+
+        return _project.DeliveryMethod switch
+        {
+            DeliveryMethod.UsbVerified => $"\nDelivery: USB Verified ({_project.DeliveredAt.Value:g})",
+            DeliveryMethod.ExternalManual => $"\nDelivery: Manual / External ({_project.DeliveredAt.Value:g})",
+            _ => $"\nPreviously delivered: {_project.DeliveredAt.Value:g}"
+        };
     }
 
     private void UpdateDriveDetails()

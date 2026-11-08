@@ -17,6 +17,7 @@ internal sealed class CustomerProjectForm : Form
     private readonly Button _newProjectButton = new();
     private readonly Button _renameProjectButton = new();
     private readonly Button _completeProjectButton = new();
+    private readonly Button _completeWithoutUsbTransferButton = new();
     private readonly Button _reopenProjectButton = new();
     private readonly Button _prepareDeliveryButton = new();
     private readonly Button _deleteEmptyProjectButton = new();
@@ -44,8 +45,8 @@ internal sealed class CustomerProjectForm : Form
 
         Text = "Customers / Projects";
         StartPosition = FormStartPosition.CenterParent;
-        MinimumSize = new Size(700, 430);
-        Size = new Size(780, 500);
+        MinimumSize = new Size(700, 460);
+        Size = new Size(780, 530);
         BackColor = Color.FromArgb(34, 36, 39);
         ForeColor = Color.WhiteSmoke;
         Font = new Font("Segoe UI", 9F);
@@ -76,7 +77,7 @@ internal sealed class CustomerProjectForm : Form
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
 
         root.Controls.Add(CreateHeader("CUSTOMERS"), 0, 0);
         root.Controls.Add(CreateHeader("PROJECT HISTORY"), 1, 0);
@@ -108,6 +109,7 @@ internal sealed class CustomerProjectForm : Form
         ConfigureButton(_reopenProjectButton, "Reopen Project");
         ConfigureButton(_prepareDeliveryButton, "Prepare Delivery");
         ConfigureButton(_completeProjectButton, "Mark Project Complete");
+        ConfigureButton(_completeWithoutUsbTransferButton, "Complete Without USB Transfer");
         ConfigureButton(_deleteEmptyProjectButton, "Delete Empty Project");
         ConfigureButton(_renameProjectButton, "Rename");
         ConfigureButton(_newProjectButton, "New Project");
@@ -115,6 +117,7 @@ internal sealed class CustomerProjectForm : Form
         projectButtons.Controls.Add(_reopenProjectButton);
         projectButtons.Controls.Add(_prepareDeliveryButton);
         projectButtons.Controls.Add(_completeProjectButton);
+        projectButtons.Controls.Add(_completeWithoutUsbTransferButton);
         projectButtons.Controls.Add(_deleteEmptyProjectButton);
         projectButtons.Controls.Add(_renameProjectButton);
         projectButtons.Controls.Add(_newProjectButton);
@@ -135,6 +138,7 @@ internal sealed class CustomerProjectForm : Form
         _newProjectButton.Click += (_, _) => AddProject();
         _renameProjectButton.Click += (_, _) => RenameProject();
         _completeProjectButton.Click += (_, _) => CompleteProject();
+        _completeWithoutUsbTransferButton.Click += (_, _) => CompleteWithoutUsbTransfer();
         _reopenProjectButton.Click += (_, _) => ReopenProject();
         _prepareDeliveryButton.Click += (_, _) => PrepareDelivery();
         _deleteEmptyProjectButton.Click += (_, _) => DeleteEmptyProject();
@@ -144,9 +148,9 @@ internal sealed class CustomerProjectForm : Form
         _projectList.FormattingEnabled = true;
         _projectList.Format += (_, eventArgs) =>
         {
-            if (eventArgs.ListItem is CustomerProject project && project.IsCompleted)
+            if (eventArgs.ListItem is CustomerProject project)
             {
-                eventArgs.Value = $"{project.DisplayName} - Completed";
+                eventArgs.Value = FormatProjectListItem(project);
             }
         };
         UpdateCustomerActions();
@@ -216,12 +220,29 @@ internal sealed class CustomerProjectForm : Form
         bool isActive = project is { IsCompleted: false };
         _completeProjectButton.Visible = isActive;
         _completeProjectButton.Enabled = isActive;
+        _completeWithoutUsbTransferButton.Visible = project is not null && !project.DeliveredAt.HasValue;
+        _completeWithoutUsbTransferButton.Enabled = project is not null && !project.DeliveredAt.HasValue;
         _reopenProjectButton.Visible = isCompleted;
         _reopenProjectButton.Enabled = isCompleted;
         _prepareDeliveryButton.Visible = isCompleted;
         _prepareDeliveryButton.Enabled = isCompleted;
         _deleteEmptyProjectButton.Enabled = project is not null && !_historyItems.Any(item => item.ProjectId == project.Id);
         UpdateDeliverySize(project);
+    }
+
+    private static string FormatProjectListItem(CustomerProject project)
+    {
+        if (!project.IsCompleted)
+        {
+            return project.DisplayName;
+        }
+
+        return project.DeliveryMethod switch
+        {
+            DeliveryMethod.UsbVerified => $"{project.DisplayName} - USB Verified",
+            DeliveryMethod.ExternalManual => $"{project.DisplayName} - Manual / External",
+            _ => $"{project.DisplayName} - Completed"
+        };
     }
 
     private void UpdateCustomerActions()
@@ -592,6 +613,7 @@ internal sealed class CustomerProjectForm : Form
         }
 
         project.DeliveredAt = DateTime.Now;
+        project.DeliveryMethod = DeliveryMethod.UsbVerified;
         StateChanged = true;
         _projectStateChanged?.Invoke();
         RefreshProjects(project.CustomerId, project.Id);
@@ -599,6 +621,46 @@ internal sealed class CustomerProjectForm : Form
             this,
             $"{delivery.DeliveredFileCount} video(s) copied and verified successfully to {delivery.DestinationDrive}.\n\nUse Windows Safely Remove Hardware before unplugging the USB.",
             "Delivery Verified",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Information);
+    }
+
+    private void CompleteWithoutUsbTransfer()
+    {
+        if (_projectList.SelectedItem is not CustomerProject project || project.DeliveredAt.HasValue)
+        {
+            return;
+        }
+
+        string confirmation =
+            $"Customer project: {project.DisplayName}\n\n" +
+            "TLCS will mark this project complete.\n\n" +
+            "TLCS will NOT copy or verify any files. Finished MP4 files will remain where they are. " +
+            "You are responsible for copying and delivering them externally.\n\n" +
+            "Continue?";
+        if (MessageBox.Show(
+                this,
+                confirmation,
+                "Complete Without USB Transfer",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        DateTime completedAt = DateTime.Now;
+        project.IsCompleted = true;
+        project.CompletedAt ??= completedAt;
+        project.DeliveredAt = completedAt;
+        project.DeliveryMethod = DeliveryMethod.ExternalManual;
+        StateChanged = true;
+        _projectStateChanged?.Invoke();
+        RefreshProjects(project.CustomerId, project.Id);
+        MessageBox.Show(
+            this,
+            "Project completed. Delivery recorded as manual/external. TLCS did not copy or verify any files.",
+            "Manual Delivery Recorded",
             MessageBoxButtons.OK,
             MessageBoxIcon.Information);
     }

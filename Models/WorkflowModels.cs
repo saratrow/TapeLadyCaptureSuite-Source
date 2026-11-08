@@ -19,6 +19,7 @@ internal sealed class CustomerProject
     public bool IsCompleted { get; set; }
     public DateTime? CompletedAt { get; set; }
     public DateTime? DeliveredAt { get; set; }
+    public DeliveryMethod? DeliveryMethod { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.Now;
 
     public string DisplayName => string.IsNullOrWhiteSpace(Name)
@@ -26,6 +27,12 @@ internal sealed class CustomerProject
         : Name;
 
     public override string ToString() => DisplayName;
+}
+
+internal enum DeliveryMethod
+{
+    UsbVerified,
+    ExternalManual
 }
 
 internal sealed class QueueItem
