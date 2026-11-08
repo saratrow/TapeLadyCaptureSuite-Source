@@ -376,6 +376,7 @@ internal sealed partial class MainForm
         }
 
         var historyItem = _activeRewriteHistoryItem;
+        var previousOriginalBackupPath = _activeReplacementOriginalBackupPath;
         if (historyItem is null)
         {
             historyItem = new CaptureHistoryItem();
@@ -393,6 +394,10 @@ internal sealed partial class MainForm
         historyItem.FileSizeBytes = File.Exists(savedPath) ? new FileInfo(savedPath).Length : 0;
         historyItem.ReviewStatus = CaptureReviewStatus.NeedsReview;
         historyItem.ReviewDisposition = null;
+        if (TryDeleteReplacedOriginalBackup(previousOriginalBackupPath, savedPath))
+        {
+            historyItem.OriginalBackupPath = null;
+        }
         historyItem.OriginalDurationSeconds = null;
         historyItem.FinalDurationSeconds = null;
         historyItem.TrimStartSeconds = null;
@@ -403,10 +408,78 @@ internal sealed partial class MainForm
 
         _activeQueueItem = null;
         _activeRewriteHistoryItem = null;
+        _activeReplacementOriginalBackupPath = null;
         RefreshQueueList();
         RefreshHistoryList();
         UpdateReviewVideosButton();
         PersistWorkflowState();
+    }
+
+    private static bool TryDeleteReplacedOriginalBackup(string? originalBackupPath, string outputPath)
+    {
+        if (string.IsNullOrWhiteSpace(originalBackupPath))
+        {
+            return true;
+        }
+
+        try
+        {
+            string normalizedBackupPath = Path.GetFullPath(originalBackupPath);
+            string normalizedOutputPath = Path.GetFullPath(outputPath);
+            string? outputDirectory = Path.GetDirectoryName(normalizedOutputPath);
+            if (string.IsNullOrWhiteSpace(outputDirectory))
+            {
+                return false;
+            }
+
+            string originalsDirectory = Path.GetFullPath(Path.Combine(outputDirectory, "Originals"));
+            if (string.Equals(normalizedBackupPath, normalizedOutputPath, StringComparison.OrdinalIgnoreCase) ||
+                !IsPathWithinDirectory(normalizedBackupPath, originalsDirectory))
+            {
+                return false;
+            }
+
+            if (!File.Exists(normalizedBackupPath))
+            {
+                return true;
+            }
+
+            if ((File.GetAttributes(normalizedBackupPath) & FileAttributes.ReparsePoint) != 0 ||
+                (File.GetAttributes(originalsDirectory) & FileAttributes.ReparsePoint) != 0)
+            {
+                return false;
+            }
+
+            File.Delete(normalizedBackupPath);
+            return !File.Exists(normalizedBackupPath);
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (NotSupportedException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+        catch (System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsPathWithinDirectory(string filePath, string directoryPath)
+    {
+        string normalizedDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directoryPath)) +
+            Path.DirectorySeparatorChar;
+        return filePath.StartsWith(normalizedDirectory, StringComparison.OrdinalIgnoreCase);
     }
 
     private void RefreshQueueList()

@@ -63,6 +63,7 @@ internal sealed partial class MainForm : Form
     private CustomerProject? _activeRecordingProject;
     private string? _activeRecordingTapeTitle;
     private CaptureHistoryItem? _activeRewriteHistoryItem;
+    private string? _activeReplacementOriginalBackupPath;
     private bool _closing;
     private bool _autoStopRequested;
     private bool _contentDetected;
@@ -1272,6 +1273,7 @@ internal sealed partial class MainForm : Form
             _activeRecordingProject = null;
             _activeRecordingTapeTitle = null;
             _activeRewriteHistoryItem = null;
+            _activeReplacementOriginalBackupPath = null;
             SetUiState(CaptureUiState.Ready);
 
             MessageBox.Show(
@@ -1408,6 +1410,7 @@ internal sealed partial class MainForm : Form
             _activeRecordingProject = null;
             _activeRecordingTapeTitle = null;
             _activeRewriteHistoryItem = null;
+            _activeReplacementOriginalBackupPath = null;
             ClearPreviewImage();
             SetUiState(CaptureUiState.Ready);
             LockRecordingControls(false);
@@ -1595,6 +1598,7 @@ internal sealed partial class MainForm : Form
     {
         outputPath = string.Empty;
         _activeRewriteHistoryItem = null;
+        _activeReplacementOriginalBackupPath = null;
 
         while (true)
         {
@@ -1609,23 +1613,29 @@ internal sealed partial class MainForm : Form
                 return false;
             }
 
-            var duplicate = _historyItems.FirstOrDefault(item =>
+            var requestedOutputPath = outputPath;
+            var titleDuplicate = _historyItems.FirstOrDefault(item =>
                 item.ProjectId == SelectedProject!.Id &&
                 string.Equals(item.TapeLabel, title, StringComparison.OrdinalIgnoreCase));
-            if (duplicate is not null)
+            var pathDuplicate = _historyItems.FirstOrDefault(item =>
+                item.ProjectId == SelectedProject!.Id &&
+                string.Equals(item.OutputPath, requestedOutputPath, StringComparison.OrdinalIgnoreCase));
+            if (titleDuplicate is not null || pathDuplicate is not null || File.Exists(requestedOutputPath))
             {
-                switch (ShowDuplicateTitleDialog(title))
+                switch (ShowDuplicateTitleDialog(title, requestedOutputPath))
                 {
                     case DuplicateTitleChoice.RewriteExisting:
                         if (MessageBox.Show(
                                 this,
-                                $"This will replace the existing recording for {title}. Are you sure?",
-                                "Rewrite Existing",
+                                $"This will replace the existing recording at {Path.GetFileName(requestedOutputPath)}. " +
+                                "After the new recording successfully finalizes, the previous recording version and its old pre-trim backup will no longer be retained. Are you sure?",
+                                "Replace Existing Recording",
                                 MessageBoxButtons.YesNo,
                                 MessageBoxIcon.Warning,
                                 MessageBoxDefaultButton.Button2) == DialogResult.Yes)
                         {
-                            _activeRewriteHistoryItem = duplicate;
+                            _activeRewriteHistoryItem = titleDuplicate ?? pathDuplicate;
+                            _activeReplacementOriginalBackupPath = _activeRewriteHistoryItem?.OriginalBackupPath;
                             return true;
                         }
                         return false;
@@ -1640,23 +1650,6 @@ internal sealed partial class MainForm : Form
                     default:
                         return false;
                 }
-            }
-
-            var candidateOutputPath = outputPath;
-            var physicalCollision = _historyItems.FirstOrDefault(item =>
-                item.ProjectId == SelectedProject!.Id &&
-                string.Equals(item.OutputPath, candidateOutputPath, StringComparison.OrdinalIgnoreCase));
-            if (physicalCollision is not null || File.Exists(candidateOutputPath))
-            {
-                var message = physicalCollision is null
-                    ? $"The filename {Path.GetFileName(candidateOutputPath)} already exists in this project. Enter a different tape title."
-                    : $"The tape title {title} would use the same filename as {physicalCollision.TapeLabel}. Enter a different tape title.";
-                MessageBox.Show(this, message, "Filename Conflict", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                if (!TryRenameTapeTitle(title))
-                {
-                    return false;
-                }
-                continue;
             }
 
             return true;
@@ -1703,13 +1696,13 @@ internal sealed partial class MainForm : Form
         }
     }
 
-    private DuplicateTitleChoice ShowDuplicateTitleDialog(string title)
+    private DuplicateTitleChoice ShowDuplicateTitleDialog(string title, string outputPath)
     {
         using var dialog = new Form
         {
-            Text = "Duplicate Tape Title",
+            Text = "Existing Recording",
             StartPosition = FormStartPosition.CenterParent,
-            ClientSize = new Size(520, 165),
+            ClientSize = new Size(620, 165),
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false,
             MinimizeBox = false,
@@ -1718,14 +1711,14 @@ internal sealed partial class MainForm : Form
         };
         var message = new Label
         {
-            Text = $"{title} already exists. What would you like to do?",
+            Text = $"An existing recording was found for {title} ({Path.GetFileName(outputPath)}). What would you like to do?",
             Location = new Point(16, 20),
-            Size = new Size(488, 46),
+            Size = new Size(588, 46),
             ForeColor = Color.WhiteSmoke
         };
-        var rewrite = new Button { Text = "Rewrite Existing", Location = new Point(16, 110), Size = new Size(130, 30) };
-        var rename = new Button { Text = "Rename New Recording", Location = new Point(154, 110), Size = new Size(158, 30) };
-        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(428, 110), Size = new Size(76, 30) };
+        var rewrite = new Button { Text = "Replace Existing Recording", Location = new Point(16, 110), Size = new Size(180, 30) };
+        var rename = new Button { Text = "Use New Name", Location = new Point(204, 110), Size = new Size(120, 30) };
+        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(528, 110), Size = new Size(76, 30) };
         rewrite.Click += (_, _) => dialog.DialogResult = DialogResult.Yes;
         rename.Click += (_, _) => dialog.DialogResult = DialogResult.Retry;
         dialog.Controls.AddRange([message, rewrite, rename, cancel]);
