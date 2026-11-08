@@ -235,7 +235,7 @@ internal sealed partial class MainForm : Form
         var panel = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 10,
+            ColumnCount = 11,
             RowCount = 2,
             Padding = new Padding(10, 6, 10, 6),
             BackColor = Color.FromArgb(52, 55, 59)
@@ -247,9 +247,9 @@ internal sealed partial class MainForm : Form
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 32));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 48));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 95));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 72));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 94));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 155));
 
@@ -291,20 +291,19 @@ internal sealed partial class MainForm : Form
         var panel = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 8,
+            ColumnCount = 7,
             RowCount = 4,
             Padding = new Padding(10, 8, 10, 8),
             BackColor = Color.FromArgb(42, 44, 47)
         };
 
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 64));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 35));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 64));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 190));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 62));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 158));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 37));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 170));
 
         panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 18));
         panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
@@ -336,9 +335,7 @@ internal sealed partial class MainForm : Form
         AddJobLabel(panel, "Save Folder", 0);
         panel.Controls.Add(_saveFolderText, 0, 3);
         panel.SetColumnSpan(_saveFolderText, 6);
-        panel.Controls.Add(_browseButton, 7, 3);
-
-        panel.SetColumnSpan(_tapeLabelText, 2);
+        panel.Controls.Add(_browseButton, 6, 3);
 
         return panel;
     }
@@ -488,7 +485,7 @@ internal sealed partial class MainForm : Form
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 32));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 48));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 126));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 160));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 72));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 70));

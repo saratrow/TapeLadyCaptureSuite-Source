@@ -131,7 +131,7 @@ internal sealed class ReviewTrimForm : Form
 
         const int desiredReviewQueueWidth = 395;
         const int preferredPanel1Minimum = 240;
-        const int preferredPanel2Minimum = 320;
+        const int preferredPanel2Minimum = 520;
         int available = Math.Max(0, _reviewSplit.ClientSize.Width - _reviewSplit.SplitterWidth);
         int panel1Minimum = Math.Min(preferredPanel1Minimum, available);
         int panel2Minimum = Math.Min(preferredPanel2Minimum, Math.Max(0, available - panel1Minimum));
@@ -205,7 +205,7 @@ internal sealed class ReviewTrimForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 108));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 98));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _title.Dock = DockStyle.Fill;
         _title.ForeColor = Color.White;
@@ -238,9 +238,6 @@ internal sealed class ReviewTrimForm : Form
         ConfigureButton(_forwardFine, "▶");
         ConfigureButton(_forwardOne, "+1s");
         ConfigureButton(_forwardTen, "+10s");
-        _play.Width = 76;
-        _backFine.Width = 30;
-        _forwardFine.Width = 30;
         _play.Click += (_, _) => ResumePlayback();
         _backTen.Click += (_, _) => NavigatePlayhead(-10);
         _backOne.Click += (_, _) => NavigatePlayhead(-1);
@@ -270,14 +267,26 @@ internal sealed class ReviewTrimForm : Form
             Seek(_selectedTimelinePosition);
             _scrubbing = false;
         };
-        var navigation = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Padding = new Padding(0, 2, 0, 0) };
-        navigation.Controls.Add(_backTen);
-        navigation.Controls.Add(_backOne);
-        navigation.Controls.Add(_backFine);
-        navigation.Controls.Add(_play);
-        navigation.Controls.Add(_forwardFine);
-        navigation.Controls.Add(_forwardOne);
-        navigation.Controls.Add(_forwardTen);
+        var navigation = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 7,
+            Padding = new Padding(0, 2, 0, 0)
+        };
+        navigation.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));
+        navigation.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 48));
+        navigation.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));
+        navigation.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        navigation.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));
+        navigation.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 48));
+        navigation.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));
+        Button[] navigationButtons = [_backTen, _backOne, _backFine, _play, _forwardFine, _forwardOne, _forwardTen];
+        for (int index = 0; index < navigationButtons.Length; index++)
+        {
+            navigationButtons[index].Dock = DockStyle.Fill;
+            navigationButtons[index].Margin = new Padding(2);
+            navigation.Controls.Add(navigationButtons[index], index, 0);
+        }
         playback.Controls.Add(_timeline, 0, 0);
         playback.Controls.Add(_position, 0, 1);
         playback.Controls.Add(navigation, 0, 2);
@@ -288,7 +297,15 @@ internal sealed class ReviewTrimForm : Form
         trimPanel.Controls.Add(BuildTrimMarkerGroup("START", _trimStart, _setStart, true), 0, 0);
         trimPanel.Controls.Add(BuildTrimMarkerGroup("END", _trimEnd, _setEnd, false), 1, 0);
 
-        var operations = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(0, 8, 0, 4) };
+        var operations = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Dock = DockStyle.Top,
+            FlowDirection = FlowDirection.LeftToRight,
+            Padding = new Padding(0, 8, 0, 4),
+            WrapContents = true
+        };
         _trimMethod.Items.AddRange(["Fast / Lossless", "Frame-Accurate"]);
         _trimMethod.SelectedIndex = 0;
         _trimMethod.DropDownStyle = ComboBoxStyle.DropDownList;
@@ -301,9 +318,6 @@ internal sealed class ReviewTrimForm : Form
         ConfigureButton(_saveTrim, _saveTrim.Text);
         ConfigureButton(_noTrim, _noTrim.Text);
         ConfigureButton(_skip, _skip.Text);
-        _saveTrim.Width = 90;
-        _noTrim.Width = 120;
-        _skip.Width = 100;
         _saveTrim.Click += async (_, _) => await SaveTrimAsync();
         _noTrim.Click += (_, _) => MarkNoTrimNeeded();
         _skip.Click += (_, _) => SkipForNow();
@@ -313,15 +327,18 @@ internal sealed class ReviewTrimForm : Form
         ConfigureButton(_blank, _blank.Text);
         ConfigureButton(_tvCommercial, _tvCommercial.Text);
         ConfigureButton(_doNotTransfer, _doNotTransfer.Text);
-        _blank.Width = 78;
-        _tvCommercial.Width = 126;
-        _doNotTransfer.Width = 126;
         _blank.BackColor = Color.FromArgb(104, 78, 42);
         _tvCommercial.BackColor = Color.FromArgb(104, 78, 42);
         _doNotTransfer.BackColor = Color.FromArgb(104, 58, 58);
         _blank.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.Blank);
         _tvCommercial.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.TvCommercial);
         _doNotTransfer.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.DoNotTransfer);
+        Button[] operationButtons = [_saveTrim, _noTrim, _skip, _blank, _tvCommercial, _doNotTransfer];
+        foreach (Button button in operationButtons)
+        {
+            button.AutoSize = true;
+            button.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        }
         operations.Controls.Add(_trimMethod);
         operations.Controls.Add(_saveTrim);
         operations.Controls.Add(_noTrim);
