@@ -241,7 +241,8 @@ internal sealed partial class MainForm
             _saveFolderText.Text = state.SaveFolder;
         }
         TrySelectText(_videoDeviceCombo, state.PreferredVideoDevice);
-        TrySelectText(_audioDeviceCombo, state.PreferredAudioDevice);
+        RefreshAudioSources();
+        RestorePreferredAudioSource(state.PreferredAudioSource, state.PreferredAudioDevice);
         MigrateLegacyOwnership();
         RefreshCustomerProjectSelectors(null, null);
         RefreshQueueList();
@@ -259,6 +260,9 @@ internal sealed partial class MainForm
                 SaveFolder = _saveFolderText.Text.Trim(),
                 PreferredVideoDevice = _videoDeviceCombo.SelectedItem?.ToString() ?? string.Empty,
                 PreferredAudioDevice = _audioDeviceCombo.SelectedItem?.ToString() ?? string.Empty,
+                PreferredAudioSource = _audioDeviceCombo.SelectedItem is AudioSourceInfo audioSource
+                    ? AudioSourcePreference.From(audioSource)
+                    : null,
                 Customers = _customers,
                 Projects = _projects,
                 Queue = _queueItems,

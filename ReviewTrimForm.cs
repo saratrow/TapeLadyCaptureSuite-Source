@@ -179,10 +179,10 @@ internal sealed class ReviewTrimForm : Form
         header.SetRowSpan(_cleanOriginalsButton, 2);
 
         ConfigureList(_videos);
-        _videos.Columns.Add("Status", 86);
-        _videos.Columns.Add("Customer", 88);
-        _videos.Columns.Add("Project", 94);
-        _videos.Columns.Add("Tape", 92);
+        _videos.Columns.Add("Status", 76);
+        _videos.Columns.Add("Customer", 76);
+        _videos.Columns.Add("Project", 82);
+        _videos.Columns.Add("Video Title", 180);
         _videos.ColumnClick += (_, eventArgs) => ChangeVideoSort(eventArgs.Column);
         _videos.SelectedIndexChanged += (_, _) => OpenSelectedVideo();
         _videos.DoubleClick += (_, _) => OpenSelectedVideo();

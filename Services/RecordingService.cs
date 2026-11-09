@@ -242,7 +242,7 @@ internal sealed class RecordingService : IDisposable
         if (_audioSource is not null)
         {
             startInfo.ArgumentList.Add("-map");
-            startInfo.ArgumentList.Add("0:a:0?");
+            startInfo.ArgumentList.Add("0:a:0");
         }
 
         startInfo.ArgumentList.Add("-vf");

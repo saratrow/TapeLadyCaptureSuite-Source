@@ -100,6 +100,7 @@ internal sealed class AppState
     public string SaveFolder { get; set; } = string.Empty;
     public string PreferredVideoDevice { get; set; } = string.Empty;
     public string PreferredAudioDevice { get; set; } = string.Empty;
+    public AudioSourcePreference? PreferredAudioSource { get; set; }
     public List<Customer> Customers { get; set; } = [];
     public List<CustomerProject> Projects { get; set; } = [];
     public List<QueueItem> Queue { get; set; } = [];

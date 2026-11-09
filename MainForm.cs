@@ -14,6 +14,7 @@ internal sealed partial class MainForm : Form
     private readonly ReviewWorkQueue _reviewWorkQueue;
     private readonly System.Windows.Forms.Timer _recordingTimer = new();
     private readonly System.Windows.Forms.Timer _fileTimer = new();
+    private readonly System.Windows.Forms.Timer _audioActivityTimer = new();
 
     private readonly ComboBox _videoDeviceCombo = new();
     private readonly ComboBox _audioDeviceCombo = new();
@@ -46,6 +47,7 @@ internal sealed partial class MainForm : Form
     private readonly TextBox _saveFolderText = new();
     private readonly Label _statusText = new();
     private readonly StatusLamp _statusLamp = new();
+    private readonly Label _audioStatusText = new();
     private readonly Label _timerText = new();
     private readonly Label _resolutionText = new();
     private readonly Label _fileSizeText = new();
@@ -71,6 +73,9 @@ internal sealed partial class MainForm : Form
     private DateTime? _blankPauseStarted;
     private TimeSpan _blankPausedDuration;
     private DateTime _lastBlankSample;
+    private DateTime _lastAudioActivityUtc;
+    private bool _audioActivityDetected;
+    private bool _audioSelectionNeedsConfirmation;
 
     // Conservative blank-frame tuning: sample infrequently and require both
     // low brightness and low variance so ordinary dark scenes are retained.
@@ -78,6 +83,8 @@ internal sealed partial class MainForm : Form
     private static readonly TimeSpan BlankSampleInterval = TimeSpan.FromMilliseconds(500);
     private const double BlankMeanLuminanceThreshold = 22;
     private const double BlankStandardDeviationThreshold = 10;
+    private const int AudioActivityThreshold = 2;
+    private static readonly TimeSpan AudioIdleWarningDelay = TimeSpan.FromSeconds(5);
 
     private enum CaptureUiState
     {
@@ -111,6 +118,10 @@ internal sealed partial class MainForm : Form
 
         _fileTimer.Interval = 1000;
         _fileTimer.Tick += (_, _) => UpdateRecordingStatistics();
+
+        _audioActivityTimer.Interval = 500;
+        _audioActivityTimer.Tick += (_, _) => UpdateAudioActivityStatus();
+        _audioActivityTimer.Start();
 
         Shown += async (_, _) =>
         {
@@ -259,6 +270,12 @@ internal sealed partial class MainForm : Form
         AddBarLabel(panel, "Video", 0);
         AddBarLabel(panel, "Audio Source", 2);
         AddBarLabel(panel, "Input", 4);
+        _audioStatusText.Dock = DockStyle.Fill;
+        _audioStatusText.Text = "AUDIO: SELECT SOURCE";
+        _audioStatusText.ForeColor = Color.Goldenrod;
+        _audioStatusText.TextAlign = ContentAlignment.MiddleRight;
+        panel.Controls.Add(_audioStatusText, 6, 0);
+        panel.SetColumnSpan(_audioStatusText, 5);
 
         ConfigureCombo(_videoDeviceCombo);
         ConfigureCombo(_audioDeviceCombo);
@@ -779,6 +796,12 @@ internal sealed partial class MainForm : Form
             }
         };
 
+        _audioDeviceCombo.SelectionChangeCommitted += (_, _) =>
+        {
+            _audioSelectionNeedsConfirmation = false;
+            UpdateAudioActivityStatus();
+        };
+
         _inputCombo.SelectionChangeCommitted += async (_, _) =>
         {
             if (_videoDeviceCombo.SelectedItem is not CaptureDeviceInfo selected ||
@@ -901,7 +924,7 @@ internal sealed partial class MainForm : Form
     private void RefreshDevices()
     {
         var priorVideo = _videoDeviceCombo.SelectedItem?.ToString();
-        var priorAudio = _audioDeviceCombo.SelectedItem?.ToString();
+        var priorAudio = _audioDeviceCombo.SelectedItem as AudioSourceInfo;
 
         _videoDeviceCombo.BeginUpdate();
         _videoDeviceCombo.Items.Clear();
@@ -924,9 +947,9 @@ internal sealed partial class MainForm : Form
         RefreshAudioSources(priorAudio);
     }
 
-    private void RefreshAudioSources(string? previous = null)
+    private void RefreshAudioSources(AudioSourceInfo? previous = null)
     {
-        previous ??= _audioDeviceCombo.SelectedItem?.ToString();
+        previous ??= _audioDeviceCombo.SelectedItem as AudioSourceInfo;
 
         _audioDeviceCombo.BeginUpdate();
         _audioDeviceCombo.Items.Clear();
@@ -942,7 +965,7 @@ internal sealed partial class MainForm : Form
             {
                 _audioDeviceCombo.Items.Add(new AudioSourceInfo(
                     AudioSourceKind.VideoDevicePin,
-                    $"Audio Pin Source ({videoDevice.Name})",
+                    $"Audio Pin Source ({videoDevice.Name} - {pinName})",
                     videoDevice.Name,
                     pinName));
             }
@@ -972,7 +995,16 @@ internal sealed partial class MainForm : Form
         }
 
         _audioDeviceCombo.EndUpdate();
-        SelectPreferredAudioDevice(_audioDeviceCombo, previous);
+        if (previous is not null && TrySelectAudioSource(_audioDeviceCombo, previous))
+        {
+            _audioSelectionNeedsConfirmation = false;
+        }
+        else
+        {
+            SelectNoAudioSource();
+            _audioSelectionNeedsConfirmation = previous is not null && previous.Kind != AudioSourceKind.None;
+        }
+        UpdateAudioActivityStatus();
     }
 
     private static void SelectPreferredVideoDevice(
@@ -1006,32 +1038,79 @@ internal sealed partial class MainForm : Form
         }
     }
 
-    private static void SelectPreferredAudioDevice(
-        ComboBox combo,
-        string? previous)
+    private void RestorePreferredAudioSource(
+        AudioSourcePreference? preferredSource,
+        string? legacyDisplayName)
     {
-        if (TrySelectText(combo, previous))
+        if (preferredSource is not null && TrySelectAudioSource(_audioDeviceCombo, preferredSource))
         {
+            _audioSelectionNeedsConfirmation = false;
+            UpdateAudioActivityStatus();
             return;
         }
 
-        var preferredWords = new[]
+        if (preferredSource is null && !string.IsNullOrWhiteSpace(legacyDisplayName))
         {
-            "Audio Pin Source", "EZCAP", "USB", "Digital Audio Interface", "Audio Grabber"
-        };
-
-        for (var index = 1; index < combo.Items.Count; index++)
-        {
-            var name = combo.Items[index]?.ToString() ?? string.Empty;
-            if (preferredWords.Any(word =>
-                    name.Contains(word, StringComparison.OrdinalIgnoreCase)))
+            var matches = _audioDeviceCombo.Items
+                .OfType<AudioSourceInfo>()
+                .Where(source => string.Equals(source.DisplayName, legacyDisplayName, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (matches.Count == 1 && TrySelectAudioSource(_audioDeviceCombo, matches[0]))
             {
-                combo.SelectedIndex = index;
+                _audioSelectionNeedsConfirmation = false;
+                UpdateAudioActivityStatus();
                 return;
             }
         }
 
-        combo.SelectedIndex = combo.Items.Count > 0 ? 0 : -1;
+        SelectNoAudioSource();
+        _audioSelectionNeedsConfirmation = preferredSource is not null || !string.IsNullOrWhiteSpace(legacyDisplayName);
+        UpdateAudioActivityStatus();
+    }
+
+    private static bool TrySelectAudioSource(ComboBox combo, AudioSourceInfo source)
+    {
+        for (int index = 0; index < combo.Items.Count; index++)
+        {
+            if (combo.Items[index] is AudioSourceInfo candidate &&
+                candidate.Kind == source.Kind &&
+                string.Equals(candidate.DeviceName, source.DeviceName, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(candidate.PinName, source.PinName, StringComparison.OrdinalIgnoreCase))
+            {
+                combo.SelectedIndex = index;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TrySelectAudioSource(ComboBox combo, AudioSourcePreference source)
+    {
+        for (int index = 0; index < combo.Items.Count; index++)
+        {
+            if (combo.Items[index] is AudioSourceInfo candidate && source.Matches(candidate))
+            {
+                combo.SelectedIndex = index;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void SelectNoAudioSource()
+    {
+        for (int index = 0; index < _audioDeviceCombo.Items.Count; index++)
+        {
+            if (_audioDeviceCombo.Items[index] is AudioSourceInfo { Kind: AudioSourceKind.None })
+            {
+                _audioDeviceCombo.SelectedIndex = index;
+                return;
+            }
+        }
+
+        _audioDeviceCombo.SelectedIndex = -1;
     }
 
     private static bool TrySelectText(ComboBox combo, string? text)
@@ -1054,6 +1133,69 @@ internal sealed partial class MainForm : Form
         }
 
         return false;
+    }
+
+    private void PreviewSession_AudioLevelChanged(object? sender, AudioLevelEventArgs eventArgs)
+    {
+        if (_closing || IsDisposed || !IsHandleCreated || eventArgs.Level < AudioActivityThreshold)
+        {
+            return;
+        }
+
+        SafeBeginInvoke(() =>
+        {
+            if (IsDisposed || !ReferenceEquals(sender, _directShowPreviewSession))
+            {
+                return;
+            }
+
+            _audioActivityDetected = true;
+            _lastAudioActivityUtc = DateTime.UtcNow;
+            UpdateAudioActivityStatus();
+        });
+    }
+
+    private bool HasRecentAudioActivity() =>
+        _audioActivityDetected && DateTime.UtcNow - _lastAudioActivityUtc < AudioIdleWarningDelay;
+
+    private void UpdateAudioActivityStatus()
+    {
+        if (IsDisposed)
+        {
+            return;
+        }
+
+        if (_audioSelectionNeedsConfirmation)
+        {
+            _audioStatusText.Text = "AUDIO: SELECT SOURCE";
+            _audioStatusText.ForeColor = Color.Goldenrod;
+            return;
+        }
+
+        if (_audioDeviceCombo.SelectedItem is not AudioSourceInfo { Kind: not AudioSourceKind.None })
+        {
+            _audioStatusText.Text = "AUDIO: SELECT SOURCE";
+            _audioStatusText.ForeColor = Color.Goldenrod;
+            return;
+        }
+
+        DirectShowPreviewSession? previewSession = _directShowPreviewSession;
+        if (previewSession is null || !previewSession.IsRunning)
+        {
+            _audioStatusText.Text = "AUDIO: WAITING FOR PREVIEW";
+            _audioStatusText.ForeColor = Color.Silver;
+            return;
+        }
+
+        if (!previewSession.IsAudioConnected || !HasRecentAudioActivity())
+        {
+            _audioStatusText.Text = "NO AUDIO DETECTED (EZCAP)";
+            _audioStatusText.ForeColor = Color.Goldenrod;
+            return;
+        }
+
+        _audioStatusText.Text = "AUDIO: ACTIVE (EZCAP PREVIEW)";
+        _audioStatusText.ForeColor = Color.FromArgb(150, 205, 155);
     }
 
     private async Task StartSelectedPreviewAsync()
@@ -1090,6 +1232,7 @@ internal sealed partial class MainForm : Form
                 _nativePreviewHost.CreateControl();
                 var previewSession = new DirectShowPreviewSession();
                 _directShowPreviewSession = previewSession;
+                previewSession.AudioLevelChanged += PreviewSession_AudioLevelChanged;
                 var diagnostics = new DirectShowPreviewStartDiagnostics(
                     device.Name,
                     device.DevicePath,
@@ -1106,6 +1249,9 @@ internal sealed partial class MainForm : Form
                 _engineText.Text =
                     $"Native DirectShow / VMR9 • {inputMessage} • Video: {previewSession.VideoStandardDescription} • Format: {previewSession.VideoFormatDescription}";
                 _fullScreenButton.Enabled = false;
+                _audioActivityDetected = false;
+                _lastAudioActivityUtc = DateTime.MinValue;
+                UpdateAudioActivityStatus();
             }
             else
             {
@@ -1193,6 +1339,37 @@ internal sealed partial class MainForm : Form
             return;
         }
 
+        var audioSource = _audioDeviceCombo.SelectedItem as AudioSourceInfo;
+        if (audioSource is null || audioSource.Kind == AudioSourceKind.None)
+        {
+            string message = _audioSelectionNeedsConfirmation
+                ? "The previously saved audio source could not be resolved. TLCS will record video without audio if you continue.\n\nSelect an audio source before recording, or continue anyway?"
+                : "No audio source is selected. TLCS will record video without audio if you continue.\n\nContinue recording anyway?";
+            if (MessageBox.Show(
+                    this,
+                    message,
+                    "No Audio Source Selected",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            {
+                return;
+            }
+        }
+        else if (audioSource.Kind == AudioSourceKind.VideoDevicePin && !HasRecentAudioActivity())
+        {
+            if (MessageBox.Show(
+                    this,
+                    "No audio activity has been detected. Continue recording anyway?",
+                    "No Audio Activity Detected",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            {
+                return;
+            }
+        }
+
         if (string.IsNullOrWhiteSpace(_tapeLabelText.Text))
         {
             _tapeLabelText.Focus();
@@ -1248,8 +1425,6 @@ internal sealed partial class MainForm : Form
             _activeRecordingTapeTitle = _tapeLabelText.Text;
             _pausedDuration = TimeSpan.Zero;
             _pauseStarted = null;
-
-            var audioSource = _audioDeviceCombo.SelectedItem as AudioSourceInfo;
 
             await _recordingService.StartSessionAsync(
                 _ffmpegPath,
@@ -1946,6 +2121,7 @@ internal sealed partial class MainForm : Form
 
         try
         {
+            previewSession.AudioLevelChanged -= PreviewSession_AudioLevelChanged;
             await previewSession.StopAsync();
         }
         finally
@@ -2161,6 +2337,7 @@ internal sealed partial class MainForm : Form
         _closing = true;
         _recordingTimer.Stop();
         _fileTimer.Stop();
+        _audioActivityTimer.Stop();
         DisposeCurrentDirectShowSession();
         await _previewService.StopAsync();
 
