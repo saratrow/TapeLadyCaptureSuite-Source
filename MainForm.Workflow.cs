@@ -365,7 +365,9 @@ internal sealed partial class MainForm
             return;
         }
 
-        var tape = _tapeLabelText.Text;
+        var tape = string.IsNullOrWhiteSpace(_activeRecordingTapeTitle)
+            ? _tapeLabelText.Text.Trim()
+            : _activeRecordingTapeTitle;
         var item = _activeQueueItem ?? _queueItems.FirstOrDefault(q =>
             q.Status != "Completed" &&
             q.CustomerId == customer.Id &&
@@ -392,7 +394,10 @@ internal sealed partial class MainForm
         historyItem.ProjectId = project.Id;
         historyItem.Customer = customer.FullName;
         historyItem.ProjectName = project.DisplayName;
-        historyItem.TapeLabel = tape;
+        if (!string.IsNullOrWhiteSpace(tape))
+        {
+            historyItem.TapeLabel = tape;
+        }
         historyItem.Notes = _notesText.Text.Trim();
         historyItem.OutputPath = savedPath;
         historyItem.FileSizeBytes = File.Exists(savedPath) ? new FileInfo(savedPath).Length : 0;
@@ -822,7 +827,10 @@ internal sealed partial class MainForm
         item.ProjectId = details.Project.Id;
         item.Customer = details.Customer.FullName;
         item.ProjectName = details.Project.DisplayName;
-        item.TapeLabel = details.TapeTitle;
+        if (!string.IsNullOrWhiteSpace(details.TapeTitle))
+        {
+            item.TapeLabel = details.TapeTitle;
+        }
         PersistWorkflowState();
         RefreshHistoryList();
     }

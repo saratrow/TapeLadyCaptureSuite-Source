@@ -130,7 +130,7 @@ internal sealed class ReviewTrimForm : Form
         }
 
         const int desiredReviewQueueWidth = 395;
-        const int preferredPanel1Minimum = 240;
+        const int preferredPanel1Minimum = 350;
         const int preferredPanel2Minimum = 520;
         int available = Math.Max(0, _reviewSplit.ClientSize.Width - _reviewSplit.SplitterWidth);
         int panel1Minimum = Math.Min(preferredPanel1Minimum, available);
@@ -180,12 +180,13 @@ internal sealed class ReviewTrimForm : Form
 
         ConfigureList(_videos);
         _videos.Columns.Add("Status", 76);
-        _videos.Columns.Add("Customer", 76);
-        _videos.Columns.Add("Project", 82);
-        _videos.Columns.Add("Video Title", 180);
+        _videos.Columns.Add("Customer", 64);
+        _videos.Columns.Add("Project", 68);
+        _videos.Columns.Add("Video Title", 160);
         _videos.ColumnClick += (_, eventArgs) => ChangeVideoSort(eventArgs.Column);
         _videos.SelectedIndexChanged += (_, _) => OpenSelectedVideo();
         _videos.DoubleClick += (_, _) => OpenSelectedVideo();
+        _videos.Resize += (_, _) => ResizeVideoTitleColumn();
 
         _status.Dock = DockStyle.Fill;
         _status.ForeColor = Color.Silver;
@@ -196,6 +197,22 @@ internal sealed class ReviewTrimForm : Form
         layout.Controls.Add(_videos, 0, 1);
         layout.Controls.Add(_status, 0, 2);
         return layout;
+    }
+
+    private void ResizeVideoTitleColumn()
+    {
+        if (_videos.Columns.Count < 4)
+        {
+            return;
+        }
+
+        const int minimumTitleWidth = 160;
+        int fixedColumnsWidth = _videos.Columns[0].Width +
+            _videos.Columns[1].Width +
+            _videos.Columns[2].Width;
+        int availableTitleWidth = _videos.ClientSize.Width - fixedColumnsWidth -
+            SystemInformation.VerticalScrollBarWidth - 4;
+        _videos.Columns[3].Width = Math.Max(minimumTitleWidth, availableTitleWidth);
     }
 
     private Control BuildEditor()
@@ -385,7 +402,7 @@ internal sealed class ReviewTrimForm : Form
             var row = new ListViewItem(StatusText(item)) { Tag = item };
             row.SubItems.Add(item.Customer);
             row.SubItems.Add(item.ProjectName);
-            row.SubItems.Add(item.TapeLabel);
+            row.SubItems.Add(ResolveVideoTitle(item));
             if (item.ReviewStatus == CaptureReviewStatus.NeedsReview)
             {
                 row.ForeColor = Color.FromArgb(245, 190, 105);
@@ -420,7 +437,7 @@ internal sealed class ReviewTrimForm : Form
             0 => CaptureHistoryDisplaySort.ByText(filtered, StatusText, _videoSortDescending),
             1 => CaptureHistoryDisplaySort.ByText(filtered, item => item.Customer, _videoSortDescending),
             2 => CaptureHistoryDisplaySort.ByText(filtered, item => item.ProjectName, _videoSortDescending),
-            3 => CaptureHistoryDisplaySort.ByText(filtered, item => item.TapeLabel, _videoSortDescending),
+            3 => CaptureHistoryDisplaySort.ByText(filtered, ResolveVideoTitle, _videoSortDescending),
             _ => filtered
         };
     }
@@ -1178,7 +1195,7 @@ internal sealed class ReviewTrimForm : Form
             return;
         }
 
-        _title.Text = $"{_selected.Customer} - {_selected.TapeLabel} ({StatusText(_selected)})";
+        _title.Text = $"{_selected.Customer} - {ResolveVideoTitle(_selected)} ({StatusText(_selected)})";
         _trimStart.Text = FormatTime(_markerPhase == MarkerEditPhase.FindingStart ? _selectedTimelinePosition : _start);
         _trimEnd.Text = FormatTime(_markerPhase == MarkerEditPhase.FindingEnd ? _selectedTimelinePosition : _end);
     }
@@ -1402,6 +1419,25 @@ internal sealed class ReviewTrimForm : Form
         button.BackColor = Color.FromArgb(72, 75, 80);
         button.ForeColor = Color.White;
         button.Margin = new Padding(3);
+    }
+
+    private static string ResolveVideoTitle(CaptureHistoryItem item)
+    {
+        if (!string.IsNullOrWhiteSpace(item.TapeLabel))
+        {
+            return item.TapeLabel.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(item.OutputPath))
+        {
+            string fileName = Path.GetFileNameWithoutExtension(item.OutputPath);
+            if (!string.IsNullOrWhiteSpace(fileName))
+            {
+                return fileName;
+            }
+        }
+
+        return "(Untitled)";
     }
 
     private static bool IsReviewableNeedsReview(CaptureHistoryItem item) =>
