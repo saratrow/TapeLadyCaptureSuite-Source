@@ -12,6 +12,7 @@ internal sealed class RecordingService : IDisposable
     private readonly object _sync = new();
     private readonly List<string> _segments = [];
     private readonly Queue<string> _recentErrors = new();
+    private const int GracefulStopTimeoutMilliseconds = 60_000;
     private Process? _process;
     private Task? _previewTask;
     private Task? _errorTask;
@@ -26,6 +27,8 @@ internal sealed class RecordingService : IDisposable
     private bool _stopping;
     private int _segmentNumber;
     private string? _activeSegmentPath;
+    private int? _lastFfmpegExitCode;
+    private bool _preserveSessionFolder;
     private bool _disposed;
 
     public bool IsRecording { get; private set; }
@@ -72,6 +75,8 @@ internal sealed class RecordingService : IDisposable
         _segments.Clear();
         _recentErrors.Clear();
         _segmentNumber = 0;
+        _lastFfmpegExitCode = null;
+        _preserveSessionFolder = false;
         FramesCaptured = 0;
         DroppedFrames = 0;
         IsPaused = false;
@@ -88,10 +93,11 @@ internal sealed class RecordingService : IDisposable
             return;
         }
 
-        await StopCurrentProcessAsync();
-
+        var stopResult = await StopCurrentProcessAsync();
         IsRecording = false;
         IsPaused = true;
+        _lastFfmpegExitCode = stopResult.ExitCode;
+        EnsureGracefulStopSucceeded(stopResult);
     }
 
     public async Task ResumeAsync()
@@ -110,61 +116,77 @@ internal sealed class RecordingService : IDisposable
 
     public async Task<string> StopSessionAsync()
     {
-        if (!IsRecording && !IsPaused)
+        try
         {
-            throw new InvalidOperationException("There is no active recording session.");
-        }
+            if (!IsRecording && !IsPaused)
+            {
+                throw new InvalidOperationException("There is no active recording session.");
+            }
 
-        if (IsRecording)
+            FfmpegStopResult? stopResult = null;
+            if (IsRecording)
+            {
+                stopResult = await StopCurrentProcessAsync();
+            }
+            else
+            {
+                await StopSegmentStallMonitorAsync();
+            }
+
+            IsRecording = false;
+            IsPaused = false;
+
+            if (stopResult is not null)
+            {
+                _lastFfmpegExitCode = stopResult.ExitCode;
+                EnsureGracefulStopSucceeded(stopResult);
+            }
+
+            if (string.IsNullOrWhiteSpace(_finalOutputPath))
+            {
+                throw new InvalidOperationException("The output filename is missing.");
+            }
+
+            if (_segments.Count == 0)
+            {
+                throw new InvalidOperationException(
+                    "No video segments were created. " + GetRecentErrorSummary());
+            }
+
+            foreach (var segment in _segments)
+            {
+                await ValidateMediaFileAsync(segment, "recorded segment");
+            }
+
+            var parent = Path.GetDirectoryName(_finalOutputPath)
+                ?? throw new InvalidOperationException("The final output folder is invalid.");
+            var stagingPath = Path.Combine(
+                parent,
+                $".tlcapture_promote_{Guid.NewGuid():N}.mp4");
+
+            if (_segments.Count == 1)
+            {
+                File.Copy(_segments[0], stagingPath, overwrite: false);
+            }
+            else
+            {
+                await ConcatenateSegmentsAsync(_segments, stagingPath);
+            }
+
+            await ValidateMediaFileAsync(stagingPath, "staged final recording");
+            PromoteStagedOutput(stagingPath, _finalOutputPath);
+
+            CleanupSessionFolder();
+            return _finalOutputPath;
+        }
+        catch (RecordingFinalizationException)
         {
-            await StopCurrentProcessAsync();
+            throw;
         }
-        else
+        catch (Exception ex)
         {
-            await StopSegmentStallMonitorAsync();
+            throw CreateRecoverableFailure("recording finalization", ex.Message, ex);
         }
-
-        IsRecording = false;
-        IsPaused = false;
-
-        if (string.IsNullOrWhiteSpace(_finalOutputPath))
-        {
-            throw new InvalidOperationException("The output filename is missing.");
-        }
-
-        if (_segments.Count == 0)
-        {
-            throw new InvalidOperationException(
-                "No video segments were created. " + GetRecentErrorSummary());
-        }
-
-        var validSegments = _segments
-            .Where(path => File.Exists(path) && new FileInfo(path).Length > 0)
-            .ToList();
-
-        if (validSegments.Count == 0)
-        {
-            throw new InvalidOperationException(
-                "The recording did not produce a usable video file. " +
-                GetRecentErrorSummary());
-        }
-
-        if (File.Exists(_finalOutputPath))
-        {
-            File.Delete(_finalOutputPath);
-        }
-
-        if (validSegments.Count == 1)
-        {
-            File.Move(validSegments[0], _finalOutputPath);
-        }
-        else
-        {
-            await ConcatenateSegmentsAsync(validSegments, _finalOutputPath);
-        }
-
-        CleanupSessionFolder();
-        return _finalOutputPath;
     }
 
     public async Task CancelSessionAsync()
@@ -180,7 +202,10 @@ internal sealed class RecordingService : IDisposable
 
         IsRecording = false;
         IsPaused = false;
-        CleanupSessionFolder();
+        if (!_preserveSessionFolder)
+        {
+            CleanupSessionFolder();
+        }
     }
 
     private async Task StartSegmentAsync()
@@ -345,15 +370,17 @@ internal sealed class RecordingService : IDisposable
         arguments.Add("512M");
     }
 
-    private async Task StopCurrentProcessAsync()
+    private async Task<FfmpegStopResult> StopCurrentProcessAsync()
     {
         Process? process;
         CancellationTokenSource? cancellation;
+        string? activeSegmentPath;
 
         lock (_sync)
         {
             process = _process;
             cancellation = _cancellation;
+            activeSegmentPath = _activeSegmentPath;
             _stopping = true;
         }
 
@@ -361,23 +388,60 @@ internal sealed class RecordingService : IDisposable
 
         if (process is null)
         {
-            return;
+            return new FfmpegStopResult(
+                DateTime.UtcNow,
+                true,
+                false,
+                null,
+                activeSegmentPath,
+                null);
         }
+
+        var stopRequestedUtc = DateTime.UtcNow;
+        Exception? stopRequestException = null;
+        var naturalExit = process.HasExited;
+        var emergencyKillRequired = false;
+        int? exitCode = null;
 
         try
         {
-            if (!process.HasExited)
+            if (!naturalExit)
             {
-                await process.StandardInput.WriteLineAsync("q");
-                await process.StandardInput.FlushAsync();
+                try
+                {
+                    await process.StandardInput.WriteLineAsync("q");
+                    await process.StandardInput.FlushAsync();
+                }
+                catch (Exception ex)
+                {
+                    stopRequestException = ex;
+                }
 
-                var exited = await WaitForExitWithTimeoutAsync(process, 8000);
+                var exited = await WaitForExitWithTimeoutAsync(
+                    process,
+                    GracefulStopTimeoutMilliseconds);
                 if (!exited && !process.HasExited)
                 {
+                    emergencyKillRequired = true;
                     process.Kill(entireProcessTree: true);
                     await process.WaitForExitAsync();
                 }
+
+                naturalExit = !emergencyKillRequired;
             }
+
+            if (process.HasExited)
+            {
+                exitCode = process.ExitCode;
+            }
+
+            return new FfmpegStopResult(
+                stopRequestedUtc,
+                naturalExit,
+                emergencyKillRequired,
+                exitCode,
+                activeSegmentPath,
+                stopRequestException);
         }
         finally
         {
@@ -396,6 +460,191 @@ internal sealed class RecordingService : IDisposable
             }
         }
     }
+
+    private void EnsureGracefulStopSucceeded(FfmpegStopResult stopResult)
+        {
+            var diagnostics = new StringBuilder()
+                .AppendLine($"Graceful stop requested (UTC): {stopResult.StopRequestedUtc:O}")
+                .AppendLine($"Natural FFmpeg exit: {stopResult.NaturalExit}")
+                .AppendLine($"Emergency Kill required: {stopResult.EmergencyKillRequired}")
+                .AppendLine($"FFmpeg exit code: {stopResult.ExitCode?.ToString() ?? "unavailable"}")
+                .AppendLine($"Temporary segment: {stopResult.SegmentPath ?? "unavailable"}")
+                .AppendLine($"Temporary segment size: {GetSegmentLength(stopResult.SegmentPath ?? string.Empty)} bytes")
+                .AppendLine($"Session folder: {_sessionFolder ?? "unavailable"}");
+
+            if (stopResult.StopRequestException is not null)
+            {
+                diagnostics.AppendLine($"Graceful stop request error: {stopResult.StopRequestException}");
+            }
+
+            var stderrTail = GetRecentErrorSummary();
+            if (!string.IsNullOrWhiteSpace(stderrTail))
+            {
+                diagnostics.AppendLine($"FFmpeg stderr tail: {stderrTail}");
+            }
+
+            if (stopResult.EmergencyKillRequired)
+            {
+                throw CreateRecoverableFailure(
+                    "graceful FFmpeg stop",
+                    "FFmpeg did not exit within 60 seconds and was terminated as an emergency fallback." +
+                    Environment.NewLine + diagnostics);
+            }
+
+            if (stopResult.StopRequestException is not null)
+            {
+                throw CreateRecoverableFailure(
+                    "graceful FFmpeg stop",
+                    "The FFmpeg stop command could not be sent, although process termination was confirmed." +
+                    Environment.NewLine + diagnostics,
+                    stopResult.StopRequestException);
+            }
+
+            if (stopResult.ExitCode != 0)
+            {
+                throw CreateRecoverableFailure(
+                    "FFmpeg exit",
+                    "FFmpeg exited with a nonzero exit code." +
+                    Environment.NewLine + diagnostics);
+            }
+        }
+
+    private async Task ValidateMediaFileAsync(string mediaPath, string stage)
+        {
+            if (!File.Exists(mediaPath))
+            {
+                throw CreateRecoverableFailure(
+                    stage,
+                    $"The expected media file was not found: {mediaPath}");
+            }
+
+            var mediaSize = new FileInfo(mediaPath).Length;
+            if (mediaSize <= 0)
+            {
+                throw CreateRecoverableFailure(
+                    stage,
+                    $"The media file is empty: {mediaPath}");
+            }
+
+            if (string.IsNullOrWhiteSpace(_ffmpegPath))
+            {
+                throw CreateRecoverableFailure(stage, "FFmpeg is not available for ffprobe validation.");
+            }
+
+            var ffprobePath = Path.Combine(
+                Path.GetDirectoryName(_ffmpegPath) ?? string.Empty,
+                "ffprobe.exe");
+            if (!File.Exists(ffprobePath))
+            {
+                throw CreateRecoverableFailure(
+                    stage,
+                    $"ffprobe.exe was not found next to FFmpeg: {ffprobePath}");
+            }
+
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = ffprobePath,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            startInfo.ArgumentList.Add("-v");
+            startInfo.ArgumentList.Add("error");
+            startInfo.ArgumentList.Add("-show_entries");
+            startInfo.ArgumentList.Add("format=duration:stream=codec_type");
+            startInfo.ArgumentList.Add("-of");
+            startInfo.ArgumentList.Add("default=noprint_wrappers=1");
+            startInfo.ArgumentList.Add(mediaPath);
+
+            using var probe = Process.Start(startInfo)
+                ?? throw CreateRecoverableFailure(stage, "ffprobe could not be started.");
+            var outputTask = probe.StandardOutput.ReadToEndAsync();
+            var errorTask = probe.StandardError.ReadToEndAsync();
+            await Task.WhenAll(probe.WaitForExitAsync(), outputTask, errorTask);
+
+            var output = await outputTask;
+            var error = await errorTask;
+            var hasVideo = output
+                .Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)
+                .Any(line => string.Equals(line.Trim(), "codec_type=video", StringComparison.Ordinal));
+            var hasAudio = output
+                .Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)
+                .Any(line => string.Equals(line.Trim(), "codec_type=audio", StringComparison.Ordinal));
+            var duration = output
+                .Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)
+                .Select(line => line.Split('=', 2))
+                .Where(parts => parts.Length == 2 &&
+                    string.Equals(parts[0], "duration", StringComparison.Ordinal))
+                .Select(parts => double.TryParse(
+                    parts[1],
+                    NumberStyles.Float,
+                    CultureInfo.InvariantCulture,
+                    out var value)
+                    ? value
+                    : 0)
+                .FirstOrDefault();
+
+            var diagnostics = new StringBuilder()
+                .AppendLine($"Stage: {stage}")
+                .AppendLine($"Segment path: {mediaPath}")
+                .AppendLine($"Segment size: {mediaSize} bytes")
+                .AppendLine($"ffprobe exit code: {probe.ExitCode}")
+                .AppendLine($"Video stream found: {hasVideo}")
+                .AppendLine($"Audio stream found: {hasAudio}")
+                .AppendLine($"Duration: {duration.ToString(CultureInfo.InvariantCulture)}")
+                .AppendLine($"ffprobe output: {output.Trim()}")
+                .AppendLine($"ffprobe error: {error.Trim()}");
+
+            if (probe.ExitCode != 0 || !hasVideo || duration <= 0 ||
+                (_audioSource is not null && !hasAudio))
+            {
+                throw CreateRecoverableFailure(stage, diagnostics.ToString());
+            }
+        }
+
+    private void PromoteStagedOutput(string stagingPath, string outputPath)
+        {
+            try
+            {
+                if (File.Exists(outputPath))
+                {
+                    File.Replace(stagingPath, outputPath, destinationBackupFileName: null);
+                }
+                else
+                {
+                    File.Move(stagingPath, outputPath);
+                }
+            }
+            catch (Exception ex)
+            {
+                throw CreateRecoverableFailure(
+                    "final-file promotion",
+                    $"Staged recording: {stagingPath}{Environment.NewLine}Final output path: {outputPath}",
+                    ex);
+            }
+        }
+
+    private RecordingFinalizationException CreateRecoverableFailure(
+            string stage,
+            string details,
+            Exception? innerException = null)
+        {
+            _preserveSessionFolder = true;
+            var message =
+                $"Recording finalization failed during {stage}.{Environment.NewLine}" +
+                $"The recoverable recording session was retained at:{Environment.NewLine}" +
+                $"{_sessionFolder ?? "unavailable"}{Environment.NewLine}{Environment.NewLine}" +
+                $"Final output path: {_finalOutputPath ?? "unavailable"}{Environment.NewLine}" +
+                $"FFmpeg exit code: {_lastFfmpegExitCode?.ToString() ?? "unavailable"}{Environment.NewLine}" +
+                $"FFmpeg stderr tail: {GetRecentErrorSummary()}{Environment.NewLine}" +
+                $"{details}";
+            if (innerException is not null)
+            {
+                message += $"{Environment.NewLine}Exception details: {innerException}";
+            }
+            return new RecordingFinalizationException(message, innerException);
+        }
 
     private void StartSegmentStallMonitor()
     {
@@ -831,6 +1080,22 @@ internal sealed class RecordingService : IDisposable
 
         _sessionFolder = null;
         _segments.Clear();
+    }
+
+    private sealed record FfmpegStopResult(
+        DateTime StopRequestedUtc,
+        bool NaturalExit,
+        bool EmergencyKillRequired,
+        int? ExitCode,
+        string? SegmentPath,
+        Exception? StopRequestException);
+
+    private sealed class RecordingFinalizationException : InvalidOperationException
+    {
+        public RecordingFinalizationException(string message, Exception? innerException = null)
+            : base(message, innerException)
+        {
+        }
     }
 
     private void ThrowIfDisposed()

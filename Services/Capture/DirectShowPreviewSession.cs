@@ -13,7 +13,6 @@ namespace TapeLadyCaptureSuite.Services.Capture;
 internal sealed class DirectShowPreviewSession : IDisposable
 {
     private static readonly Guid SampleGrabberClsid = new("C1F400A0-3F08-11D3-9F0B-006008039E37");
-    private static readonly Guid NullRendererClsid = new("C1F400A4-3F08-11D3-9F0B-006008039E37");
     private static readonly Guid PcmSubType = new("00000001-0000-0010-8000-00AA00389B71");
 
     private IGraphBuilder? _graph;
@@ -21,7 +20,7 @@ internal sealed class DirectShowPreviewSession : IDisposable
     private IBaseFilter? _sourceFilter;
     private IBaseFilter? _videoRenderer;
     private IBaseFilter? _audioSampleGrabberFilter;
-    private IBaseFilter? _audioNullRenderer;
+    private IBaseFilter? _audioRenderer;
     private ISampleGrabber? _audioSampleGrabber;
     private AudioSampleCallback? _audioCallback;
     private IMediaControl? _mediaControl;
@@ -255,7 +254,7 @@ internal sealed class DirectShowPreviewSession : IDisposable
         }
 
         object? sampleGrabberObject = null;
-        object? nullRendererObject = null;
+        object? audioRendererObject = null;
 
         try
         {
@@ -288,18 +287,15 @@ internal sealed class DirectShowPreviewSession : IDisposable
             DsError.ThrowExceptionForHR(hr);
             diagnostics?.CompletePhase("audio branch: Add Sample Grabber");
 
-            diagnostics?.BeginPhase("audio branch: Null Renderer creation");
-            Type nullRendererType = Type.GetTypeFromCLSID(NullRendererClsid, throwOnError: true)!;
-            nullRendererObject = Activator.CreateInstance(nullRendererType)
-                ?? throw new InvalidOperationException("DirectShow Null Renderer could not be created.");
-
-            _audioNullRenderer = (IBaseFilter)nullRendererObject;
-            diagnostics?.CompletePhase("audio branch: Null Renderer creation");
-            diagnostics?.BeginPhase("audio branch: Add Null Renderer");
-            hr = _graph.AddFilter(_audioNullRenderer, "Tape Lady Audio Null Renderer");
-            diagnostics?.RecordHResult("IGraphBuilder.AddFilter(audio Null Renderer)", hr);
+            diagnostics?.BeginPhase("audio branch: default audio renderer creation");
+            audioRendererObject = new AudioRender();
+            _audioRenderer = (IBaseFilter)audioRendererObject;
+            diagnostics?.CompletePhase("audio branch: default audio renderer creation");
+            diagnostics?.BeginPhase("audio branch: Add default audio renderer");
+            hr = _graph.AddFilter(_audioRenderer, "Tape Lady Audio Renderer");
+            diagnostics?.RecordHResult("IGraphBuilder.AddFilter(default audio renderer)", hr);
             DsError.ThrowExceptionForHR(hr);
-            diagnostics?.CompletePhase("audio branch: Add Null Renderer");
+            diagnostics?.CompletePhase("audio branch: Add default audio renderer");
 
             _audioCallback = new AudioSampleCallback(level =>
                 AudioLevelChanged?.Invoke(this, new AudioLevelEventArgs(level)));
@@ -319,13 +315,13 @@ internal sealed class DirectShowPreviewSession : IDisposable
                 MediaType.Audio,
                 _sourceFilter,
                 _audioSampleGrabberFilter,
-                _audioNullRenderer);
+                _audioRenderer);
             diagnostics?.RecordHResult("ICaptureGraphBuilder2.RenderStream(audio)", hr);
             DsError.ThrowExceptionForHR(hr);
             diagnostics?.CompletePhase("audio branch: RenderStream");
 
             IsAudioConnected = true;
-            AudioDescription = "EZCAP Audio / PCM (live level active)";
+            AudioDescription = "EZCAP Audio / PCM (live monitor and level active)";
         }
         catch (Exception ex)
         {
@@ -614,7 +610,7 @@ internal sealed class DirectShowPreviewSession : IDisposable
             (ReferenceEquals(filter, _sourceFilter) ||
              ReferenceEquals(filter, _videoRenderer) ||
              ReferenceEquals(filter, _audioSampleGrabberFilter) ||
-             ReferenceEquals(filter, _audioNullRenderer)))
+             ReferenceEquals(filter, _audioRenderer)))
         {
             return;
         }
@@ -801,7 +797,7 @@ internal sealed class DirectShowPreviewSession : IDisposable
         AudioDescription = "Not connected";
 
         if (_graph is null && _captureGraph is null && _sourceFilter is null &&
-            _videoRenderer is null && _audioSampleGrabberFilter is null && _audioNullRenderer is null &&
+            _videoRenderer is null && _audioSampleGrabberFilter is null && _audioRenderer is null &&
             _audioSampleGrabber is null && _mediaControl is null && _videoWindow is null &&
             _vmrWindowlessControl is null)
         {
@@ -814,7 +810,7 @@ internal sealed class DirectShowPreviewSession : IDisposable
             _sourceFilter,
             _videoRenderer,
             _audioSampleGrabberFilter,
-            _audioNullRenderer,
+            _audioRenderer,
             _audioSampleGrabber,
             _mediaControl,
             _videoWindow,
@@ -825,7 +821,7 @@ internal sealed class DirectShowPreviewSession : IDisposable
         _sourceFilter = null;
         _videoRenderer = null;
         _audioSampleGrabber = null;
-        _audioNullRenderer = null;
+        _audioRenderer = null;
         _audioSampleGrabberFilter = null;
         _audioCallback = null;
         _mediaControl = null;
@@ -884,7 +880,7 @@ internal sealed class DirectShowPreviewSession : IDisposable
         }
 
         ReleaseCom(resources.AudioSampleGrabber);
-        ReleaseCom(resources.AudioNullRenderer);
+        ReleaseCom(resources.AudioRenderer);
         ReleaseCom(resources.AudioSampleGrabberFilter);
     }
 
@@ -896,14 +892,14 @@ internal sealed class DirectShowPreviewSession : IDisposable
             null,
             null,
             _audioSampleGrabberFilter,
-            _audioNullRenderer,
+            _audioRenderer,
             _audioSampleGrabber,
             null,
             null,
             null));
 
         _audioSampleGrabber = null;
-        _audioNullRenderer = null;
+        _audioRenderer = null;
         _audioSampleGrabberFilter = null;
         _audioCallback = null;
     }
@@ -936,7 +932,7 @@ internal sealed class DirectShowPreviewSession : IDisposable
         IBaseFilter? SourceFilter,
         IBaseFilter? VideoRenderer,
         IBaseFilter? AudioSampleGrabberFilter,
-        IBaseFilter? AudioNullRenderer,
+        IBaseFilter? AudioRenderer,
         ISampleGrabber? AudioSampleGrabber,
         IMediaControl? MediaControl,
         IVideoWindow? VideoWindow,

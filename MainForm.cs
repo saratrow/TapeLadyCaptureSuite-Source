@@ -74,6 +74,7 @@ internal sealed partial class MainForm : Form
     private TimeSpan _blankPausedDuration;
     private DateTime _lastBlankSample;
     private DateTime _lastAudioActivityUtc;
+    private DateTime? _previewAudioMonitoringStartedUtc;
     private bool _audioActivityDetected;
     private bool _audioSelectionNeedsConfirmation;
 
@@ -1158,10 +1159,28 @@ internal sealed partial class MainForm : Form
     private bool HasRecentAudioActivity() =>
         _audioActivityDetected && DateTime.UtcNow - _lastAudioActivityUtc < AudioIdleWarningDelay;
 
+    private bool HasReachedNoAudioDetectedState(DirectShowPreviewSession previewSession) =>
+        _previewAudioMonitoringStartedUtc.HasValue &&
+        DateTime.UtcNow - _previewAudioMonitoringStartedUtc.Value >= AudioIdleWarningDelay &&
+        (!previewSession.IsAudioConnected || !HasRecentAudioActivity());
+
+    private bool HasExplicitNoAudioPreviewState() =>
+        _directShowPreviewSession is { IsRunning: true } previewSession &&
+        HasReachedNoAudioDetectedState(previewSession);
+
     private void UpdateAudioActivityStatus()
     {
         if (IsDisposed)
         {
+            return;
+        }
+
+        if (_captureState is CaptureUiState.Recording
+            or CaptureUiState.Paused
+            or CaptureUiState.Finalizing)
+        {
+            _audioStatusText.Text = "AUDIO: RECORDING";
+            _audioStatusText.ForeColor = Color.Silver;
             return;
         }
 
@@ -1181,6 +1200,13 @@ internal sealed partial class MainForm : Form
 
         DirectShowPreviewSession? previewSession = _directShowPreviewSession;
         if (previewSession is null || !previewSession.IsRunning)
+        {
+            _audioStatusText.Text = "AUDIO: WAITING FOR PREVIEW";
+            _audioStatusText.ForeColor = Color.Silver;
+            return;
+        }
+
+        if (!HasReachedNoAudioDetectedState(previewSession))
         {
             _audioStatusText.Text = "AUDIO: WAITING FOR PREVIEW";
             _audioStatusText.ForeColor = Color.Silver;
@@ -1251,6 +1277,7 @@ internal sealed partial class MainForm : Form
                 _fullScreenButton.Enabled = false;
                 _audioActivityDetected = false;
                 _lastAudioActivityUtc = DateTime.MinValue;
+                _previewAudioMonitoringStartedUtc = DateTime.UtcNow;
                 UpdateAudioActivityStatus();
             }
             else
@@ -1356,7 +1383,8 @@ internal sealed partial class MainForm : Form
                 return;
             }
         }
-        else if (audioSource.Kind == AudioSourceKind.VideoDevicePin && !HasRecentAudioActivity())
+        else if (audioSource.Kind == AudioSourceKind.VideoDevicePin &&
+            HasExplicitNoAudioPreviewState())
         {
             if (MessageBox.Show(
                     this,
@@ -1546,6 +1574,9 @@ internal sealed partial class MainForm : Form
             return;
         }
 
+        string? savedPath = null;
+        var recordingSaved = false;
+
         try
         {
             LockRecordingControls(true);
@@ -1560,7 +1591,8 @@ internal sealed partial class MainForm : Form
             _recordingTimer.Stop();
             _fileTimer.Stop();
 
-            var savedPath = await _recordingService.StopSessionAsync();
+            savedPath = await _recordingService.StopSessionAsync();
+            recordingSaved = true;
             _activeOutputPath = savedPath;
             _tapeLabelText.Clear();
             UpdateRecordingStatistics();
@@ -1568,10 +1600,16 @@ internal sealed partial class MainForm : Form
         }
         catch (Exception ex)
         {
+            var message = recordingSaved
+                ? $"Recording saved successfully at:{Environment.NewLine}{savedPath}{Environment.NewLine}{Environment.NewLine}" +
+                  $"Post-save workflow update failed: {ex.Message}"
+                : ex.Message;
             MessageBox.Show(
                 this,
-                ex.Message,
-                "Unable to Finalize Recording",
+                message,
+                recordingSaved
+                    ? "Recording Saved, Workflow Update Failed"
+                    : "Unable to Finalize Recording",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
         }
@@ -1586,7 +1624,23 @@ internal sealed partial class MainForm : Form
             ClearPreviewImage();
             SetUiState(CaptureUiState.Ready);
             LockRecordingControls(false);
-            await StartSelectedPreviewAsync();
+            try
+            {
+                await StartSelectedPreviewAsync();
+            }
+            catch (Exception ex)
+            {
+                var message = recordingSaved
+                    ? $"Recording saved successfully at:{Environment.NewLine}{savedPath}{Environment.NewLine}{Environment.NewLine}" +
+                      $"Preview restart failed: {ex.Message}"
+                    : $"Preview restart failed after recording finalization: {ex.Message}";
+                MessageBox.Show(
+                    this,
+                    message,
+                    "Preview Restart Failed",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
         }
     }
 
@@ -2080,6 +2134,7 @@ internal sealed partial class MainForm : Form
         _stopAfterBlankHours.Enabled = !sessionActive;
         _stopAfterBlankMinutes.Enabled = !sessionActive;
         SetWorkflowEditingEnabled(!sessionActive);
+        UpdateAudioActivityStatus();
     }
 
     private void LockRecordingControls(bool locked)
@@ -2114,6 +2169,7 @@ internal sealed partial class MainForm : Form
     {
         DirectShowPreviewSession? previewSession = _directShowPreviewSession;
         _directShowPreviewSession = null;
+        _previewAudioMonitoringStartedUtc = null;
         if (previewSession is null)
         {
             return;
