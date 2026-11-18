@@ -69,10 +69,17 @@ internal sealed partial class MainForm : Form
     private bool _closing;
     private bool _autoStopRequested;
     private bool _contentDetected;
+    private DateTime? _recordingContentDetectedUtc;
     private DateTime? _blankStarted;
     private DateTime? _blankPauseStarted;
     private TimeSpan _blankPausedDuration;
     private DateTime _lastBlankSample;
+    private DateTime _lastBlankDiagnosticsLogUtc;
+    private string? _lastBlankDiagnosticsState;
+    private double? _lastBlankMeanLuminance;
+    private double? _lastBlankStandardDeviation;
+    private bool? _lastBlankClassification;
+    private Size _lastBlankFrameSize;
     private DateTime _lastAudioActivityUtc;
     private DateTime? _previewAudioMonitoringStartedUtc;
     private bool _audioActivityDetected;
@@ -82,10 +89,17 @@ internal sealed partial class MainForm : Form
     // low brightness and low variance so ordinary dark scenes are retained.
     private static readonly TimeSpan BlankStartupGrace = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan BlankSampleInterval = TimeSpan.FromMilliseconds(500);
-    private const double BlankMeanLuminanceThreshold = 22;
+    private static readonly TimeSpan BlankDiagnosticsLogInterval = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan FreshRecordingPreviewFrameMaximumAge = TimeSpan.FromSeconds(3);
+    private const double BlankMeanLuminanceThreshold = 28;
     private const double BlankStandardDeviationThreshold = 10;
+    private const long MaximumBlankDiagnosticsLogSize = 256 * 1024;
+    private static readonly object BlankDiagnosticsLogLock = new();
+    private const long MaximumPreviewStartDiagnosticsLogSize = 256 * 1024;
+    private static readonly object PreviewStartDiagnosticsLogLock = new();
     private const int AudioActivityThreshold = 2;
     private static readonly TimeSpan AudioIdleWarningDelay = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ContentDetectionAudioGracePeriod = TimeSpan.FromSeconds(5);
 
     private enum CaptureUiState
     {
@@ -469,11 +483,17 @@ internal sealed partial class MainForm : Form
         };
         _nativePreviewHost.Paint += (_, e) =>
         {
-            _directShowPreviewSession?.RecordPreviewHostEvent("Paint", _nativePreviewHost);
+            DirectShowPreviewSession? previewSession = _directShowPreviewSession;
+            if (previewSession is null)
+            {
+                return;
+            }
+
+            previewSession.RecordPreviewHostEvent("Paint", _nativePreviewHost);
             IntPtr hdc = e.Graphics.GetHdc();
             try
             {
-                _directShowPreviewSession.RepaintVideo(hdc);
+                previewSession.RepaintVideo(hdc);
             }
             finally
             {
@@ -1179,6 +1199,15 @@ internal sealed partial class MainForm : Form
             or CaptureUiState.Paused
             or CaptureUiState.Finalizing)
         {
+            if (_recordingContentDetectedUtc.HasValue &&
+                DateTime.UtcNow - _recordingContentDetectedUtc.Value >= ContentDetectionAudioGracePeriod &&
+                !HasRecentAudioActivity())
+            {
+                _audioStatusText.Text = "NO AUDIO DETECTED (RECORDING)";
+                _audioStatusText.ForeColor = Color.Goldenrod;
+                return;
+            }
+
             _audioStatusText.Text = "AUDIO: RECORDING";
             _audioStatusText.ForeColor = Color.Silver;
             return;
@@ -1233,6 +1262,11 @@ internal sealed partial class MainForm : Form
             return;
         }
 
+        VideoInputKind selectedInput = VideoInputKind.Composite;
+        AudioSourceInfo? selectedAudioSource = null;
+        DirectShowPreviewStartDiagnostics? previewDiagnostics = null;
+        DirectShowPreviewSession? previewSessionForDiagnostics = null;
+
         try
         {
             _startPreviewButton.Enabled = false;
@@ -1242,9 +1276,10 @@ internal sealed partial class MainForm : Form
             await StopActivePreviewEngineAsync();
             ClearPreviewImage();
 
-            var selectedInput = _inputCombo.SelectedIndex == 1
+            selectedInput = _inputCombo.SelectedIndex == 1
                 ? VideoInputKind.SVideo
                 : VideoInputKind.Composite;
+            selectedAudioSource = _audioDeviceCombo.SelectedItem as AudioSourceInfo;
 
             DeviceService.TrySetVideoInput(
                 device,
@@ -1258,8 +1293,9 @@ internal sealed partial class MainForm : Form
                 _nativePreviewHost.CreateControl();
                 var previewSession = new DirectShowPreviewSession();
                 _directShowPreviewSession = previewSession;
+                previewSessionForDiagnostics = previewSession;
                 previewSession.AudioLevelChanged += PreviewSession_AudioLevelChanged;
-                var diagnostics = new DirectShowPreviewStartDiagnostics(
+                previewDiagnostics = new DirectShowPreviewStartDiagnostics(
                     device.Name,
                     device.DevicePath,
                     DirectShowRendererMode.Vmr9Windowless,
@@ -1270,7 +1306,7 @@ internal sealed partial class MainForm : Form
                     _nativePreviewHost.Handle,
                     _nativePreviewHost.ClientSize,
                     DirectShowRendererMode.Vmr9Windowless,
-                    diagnostics);
+                    previewDiagnostics);
 
                 _engineText.Text =
                     $"Native DirectShow / VMR9 • {inputMessage} • Video: {previewSession.VideoStandardDescription} • Format: {previewSession.VideoFormatDescription}";
@@ -1296,11 +1332,18 @@ internal sealed partial class MainForm : Form
         }
         catch (Exception ex)
         {
+            string diagnosticLogPath = PersistPreviewStartDiagnostics(
+                ex,
+                previewDiagnostics,
+                previewSessionForDiagnostics,
+                device,
+                selectedInput,
+                selectedAudioSource);
             await StopActivePreviewEngineAsync();
             SetUiState(CaptureUiState.Ready);
             MessageBox.Show(
                 this,
-                ex.Message,
+                $"{ex.Message}\r\n\r\nPreview diagnostics: {diagnosticLogPath}",
                 "Unable to Start Preview",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
@@ -1309,6 +1352,62 @@ internal sealed partial class MainForm : Form
         {
             _startPreviewButton.Enabled = true;
         }
+    }
+
+    private static string PersistPreviewStartDiagnostics(
+        Exception exception,
+        DirectShowPreviewStartDiagnostics? diagnostics,
+        DirectShowPreviewSession? previewSession,
+        CaptureDeviceInfo device,
+        VideoInputKind selectedInput,
+        AudioSourceInfo? selectedAudioSource)
+    {
+        var logFolder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "TapeLady",
+            "CaptureSuite");
+        var logPath = Path.Combine(logFolder, "preview-start-diagnostics.log");
+        string graphReport = previewSession?.Vmr9DiagnosticsReport
+            ?? diagnostics?.BuildReport("No DirectShow graph report was available.")
+            ?? "No DirectShow diagnostics were created.";
+        string entry =
+            $"{DateTime.UtcNow:O} | preview startup failure{Environment.NewLine}" +
+            $"phase={diagnostics?.CurrentPhase ?? "not started"}{Environment.NewLine}" +
+            $"exceptionType={exception.GetType().FullName}{Environment.NewLine}" +
+            $"message={exception.Message}{Environment.NewLine}" +
+            $"stackTrace={exception.StackTrace ?? "<none>"}{Environment.NewLine}" +
+            $"innerException={exception.InnerException?.ToString() ?? "<none>"}{Environment.NewLine}" +
+            $"videoDeviceName={device.Name}{Environment.NewLine}" +
+            $"videoDevicePath={device.DevicePath}{Environment.NewLine}" +
+            $"selectedInput={selectedInput}{Environment.NewLine}" +
+            $"selectedAudioSource={selectedAudioSource?.DisplayName ?? "<none>"}; " +
+            $"kind={selectedAudioSource?.Kind.ToString() ?? "<none>"}; " +
+            $"device={selectedAudioSource?.DeviceName ?? "<none>"}; " +
+            $"pin={selectedAudioSource?.PinName ?? "<none>"}{Environment.NewLine}" +
+            $"exception={exception}{Environment.NewLine}" +
+            $"directShowDiagnostics={Environment.NewLine}{graphReport}{Environment.NewLine}" +
+            $"---{Environment.NewLine}";
+
+        try
+        {
+            lock (PreviewStartDiagnosticsLogLock)
+            {
+                Directory.CreateDirectory(logFolder);
+                if (File.Exists(logPath) &&
+                    new FileInfo(logPath).Length >= MaximumPreviewStartDiagnosticsLogSize)
+                {
+                    File.WriteAllText(logPath, string.Empty);
+                }
+
+                File.AppendAllText(logPath, entry);
+            }
+        }
+        catch (Exception writeException)
+        {
+            Debug.WriteLine($"Preview startup diagnostics could not be written to {logPath}: {writeException}");
+        }
+
+        return logPath;
     }
 
     private async Task StopPreviewAsync()
@@ -1376,20 +1475,6 @@ internal sealed partial class MainForm : Form
                     this,
                     message,
                     "No Audio Source Selected",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning,
-                    MessageBoxDefaultButton.Button2) != DialogResult.Yes)
-            {
-                return;
-            }
-        }
-        else if (audioSource.Kind == AudioSourceKind.VideoDevicePin &&
-            HasExplicitNoAudioPreviewState())
-        {
-            if (MessageBox.Show(
-                    this,
-                    "No audio activity has been detected. Continue recording anyway?",
-                    "No Audio Activity Detected",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Warning,
                     MessageBoxDefaultButton.Button2) != DialogResult.Yes)
@@ -1648,10 +1733,17 @@ internal sealed partial class MainForm : Form
     {
         _autoStopRequested = false;
         _contentDetected = false;
+        _recordingContentDetectedUtc = null;
         _blankStarted = null;
         _blankPauseStarted = null;
         _blankPausedDuration = TimeSpan.Zero;
         _lastBlankSample = DateTime.MinValue;
+        _lastBlankDiagnosticsLogUtc = DateTime.MinValue;
+        _lastBlankDiagnosticsState = null;
+        _lastBlankMeanLuminance = null;
+        _lastBlankStandardDeviation = null;
+        _lastBlankClassification = null;
+        _lastBlankFrameSize = Size.Empty;
         _engineText.Text = "Waiting for picture...";
     }
 
@@ -1679,6 +1771,7 @@ internal sealed partial class MainForm : Form
         if (!_contentDetected && elapsed >= BlankStartupGrace)
         {
             _autoStopRequested = true;
+            WriteBlankDiagnostics("auto-stop triggered");
             await StopRecordingAsync();
             return;
         }
@@ -1688,6 +1781,7 @@ internal sealed partial class MainForm : Form
             TimeSpan.FromMinutes(GetBlankStopAfterMinutes()))
         {
             _autoStopRequested = true;
+            WriteBlankDiagnostics("auto-stop triggered");
             await StopRecordingAsync();
         }
     }
@@ -1714,22 +1808,7 @@ internal sealed partial class MainForm : Form
             return;
         }
 
-        if (!_contentDetected)
-        {
-            _engineText.Text = $"Waiting for picture... (blank startup grace: {FormatDuration(BlankStartupGrace)})";
-            return;
-        }
-
-        if (_blankStarted is null)
-        {
-            _engineText.Text = "Blank monitoring active";
-            return;
-        }
-
-        var blankElapsed = GetBlankElapsed();
-        var threshold = TimeSpan.FromMinutes(GetBlankStopAfterMinutes());
-        _engineText.Text =
-            $"Blank: {FormatDuration(blankElapsed)} / {FormatDuration(threshold)}";
+        UpdateBlankMonitorDiagnosticsStatus();
     }
 
     private static string FormatDuration(TimeSpan duration)
@@ -2252,20 +2331,144 @@ internal sealed partial class MainForm : Form
 
         var mean = sum / count;
         var variance = Math.Max(0, (sumSquares / count) - (mean * mean));
+        var standardDeviation = Math.Sqrt(variance);
         var isBlank = mean <= BlankMeanLuminanceThreshold &&
-            Math.Sqrt(variance) <= BlankStandardDeviationThreshold;
+            standardDeviation <= BlankStandardDeviationThreshold;
+        var hadContent = _contentDetected;
+        var blankWasRunning = _blankStarted.HasValue;
+        string transitionReason;
 
         if (!isBlank)
         {
             _contentDetected = true;
+            if (!hadContent && _recordingContentDetectedUtc is null && _captureState == CaptureUiState.Recording)
+            {
+                _recordingContentDetectedUtc = now;
+            }
             _blankStarted = null;
+            transitionReason = !hadContent
+                ? "first content detected"
+                : blankWasRunning
+                    ? "blank reset by content"
+                    : "content";
         }
         else if (_contentDetected && _blankStarted is null)
         {
             _blankStarted = now;
+            transitionReason = "blank started";
+        }
+        else if (_contentDetected)
+        {
+            transitionReason = "blank continued";
+        }
+        else
+        {
+            transitionReason = "blank before content";
         }
 
+        _lastBlankMeanLuminance = mean;
+        _lastBlankStandardDeviation = standardDeviation;
+        _lastBlankClassification = isBlank;
+        _lastBlankFrameSize = frame.Size;
+        WriteBlankDiagnostics(transitionReason);
         UpdateAutoStopStatus();
+    }
+
+    private void UpdateBlankMonitorDiagnosticsStatus()
+    {
+        DateTime? lastFrameUtc = _recordingService.LastPreviewFrameUtc;
+        TimeSpan? frameAge = lastFrameUtc.HasValue
+            ? DateTime.UtcNow - lastFrameUtc.Value
+            : null;
+
+        if (!frameAge.HasValue || frameAge.Value > FreshRecordingPreviewFrameMaximumAge)
+        {
+            var lastFrame = frameAge.HasValue
+                ? $"Last frame {frameAge.Value.TotalSeconds:0.0}s ago"
+                : "No decoded frame received";
+            _engineText.Text = $"Blank monitor: NO FRESH FRAME | {lastFrame}";
+            WriteBlankDiagnostics("no fresh frame");
+            return;
+        }
+
+        if (!_lastBlankClassification.HasValue ||
+            !_lastBlankMeanLuminance.HasValue ||
+            !_lastBlankStandardDeviation.HasValue)
+        {
+            _engineText.Text =
+                $"Blank monitor: awaiting sample | Frame age {frameAge.Value.TotalSeconds:0.0}s";
+            return;
+        }
+
+        if (_lastBlankClassification.Value && _blankStarted.HasValue)
+        {
+            _engineText.Text =
+                $"Blank monitor: BLANK {FormatDuration(GetBlankElapsed())} / " +
+                $"{FormatDuration(TimeSpan.FromMinutes(GetBlankStopAfterMinutes()))} | " +
+                $"Luma {_lastBlankMeanLuminance.Value:0.0} | SD {_lastBlankStandardDeviation.Value:0.0}";
+            return;
+        }
+
+        _engineText.Text =
+            $"Blank monitor: {(_lastBlankClassification.Value ? "BLANK" : "CONTENT")} | " +
+            $"Luma {_lastBlankMeanLuminance.Value:0.0} | " +
+            $"SD {_lastBlankStandardDeviation.Value:0.0} | " +
+            $"Frame age {frameAge.Value.TotalSeconds:0.0}s";
+    }
+
+    private void WriteBlankDiagnostics(string reason)
+    {
+        var now = DateTime.UtcNow;
+        bool isTransition = !string.Equals(
+            reason,
+            _lastBlankDiagnosticsState,
+            StringComparison.Ordinal);
+        if (!isTransition && now - _lastBlankDiagnosticsLogUtc < BlankDiagnosticsLogInterval)
+        {
+            return;
+        }
+
+        _lastBlankDiagnosticsState = reason;
+        _lastBlankDiagnosticsLogUtc = now;
+        DateTime? lastFrameUtc = _recordingService.LastPreviewFrameUtc;
+        TimeSpan? frameAge = lastFrameUtc.HasValue ? now - lastFrameUtc.Value : null;
+        var entry =
+            $"{now:O} | reason={reason} | lastFrameUtc={lastFrameUtc?.ToString("O") ?? "none"} | " +
+            $"frameAgeSeconds={frameAge?.TotalSeconds.ToString("0.0") ?? "n/a"} | " +
+            $"decodedFrames={_recordingService.DecodedPreviewFrameCount} | " +
+            $"invalidJpegs={_recordingService.InvalidPreviewFrameCount} | " +
+            $"frame={_lastBlankFrameSize.Width}x{_lastBlankFrameSize.Height} | " +
+            $"luma={_lastBlankMeanLuminance?.ToString("0.0") ?? "n/a"} | " +
+            $"sd={_lastBlankStandardDeviation?.ToString("0.0") ?? "n/a"} | " +
+            $"classification={(_lastBlankClassification == true ? "BLANK" : _lastBlankClassification == false ? "CONTENT" : "n/a")} | " +
+            $"contentDetected={_contentDetected} | " +
+            $"blankStarted={_blankStarted?.ToString("O") ?? "none"} | " +
+            $"blankElapsed={GetBlankElapsed():c}";
+
+        Debug.WriteLine($"Blank monitor: {entry}");
+        try
+        {
+            var logFolder = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "TapeLady",
+                "CaptureSuite");
+            var logPath = Path.Combine(logFolder, "blank-monitor-diagnostics.log");
+            lock (BlankDiagnosticsLogLock)
+            {
+                Directory.CreateDirectory(logFolder);
+                if (File.Exists(logPath) &&
+                    new FileInfo(logPath).Length >= MaximumBlankDiagnosticsLogSize)
+                {
+                    File.WriteAllText(logPath, string.Empty);
+                }
+
+                File.AppendAllText(logPath, entry + Environment.NewLine);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"Blank monitor diagnostics could not be written: {ex}");
+        }
     }
 
     private void ClearPreviewImage()

@@ -128,7 +128,12 @@ internal sealed class DirectShowPreviewSession : IDisposable
 
             Guid filterId = typeof(IBaseFilter).GUID;
             diagnostics?.BeginPhase("source filter add: BindToObject");
-            selectedDevice.Mon.BindToObject(null, null, ref filterId, out object filterObject);
+            if (selectedDevice.Mon is not { } deviceMoniker)
+            {
+                throw new InvalidOperationException("The selected DirectShow device has no moniker.");
+            }
+
+            deviceMoniker.BindToObject(null, null, ref filterId, out object filterObject);
             _sourceFilter = (IBaseFilter)filterObject;
             diagnostics?.CompletePhase("source filter add: BindToObject");
 
@@ -229,8 +234,9 @@ internal sealed class DirectShowPreviewSession : IDisposable
             diagnostics?.Record("Graph running state: true");
             diagnostics?.Record("IVMRWindowlessControl9.RepaintVideo: not called by this preview path");
         }
-        catch
+        catch (Exception ex)
         {
+            diagnostics?.LogStartFailure(ex);
             Stop();
             throw;
         }
@@ -634,25 +640,25 @@ internal sealed class DirectShowPreviewSession : IDisposable
 
         if (mediaType.formatType == FormatType.VideoInfo)
         {
-            var videoInfo = Marshal.PtrToStructure<VideoInfoHeader>(mediaType.formatPtr);
-            if (videoInfo.BmiHeader is null)
+            VideoInfoHeader? videoInfo = Marshal.PtrToStructure<VideoInfoHeader>(mediaType.formatPtr);
+            if (videoInfo is null || videoInfo.BmiHeader is not { } bitmapInfoHeader)
             {
                 return subtype;
             }
 
-            return DescribeVideoFormat(subtype, videoInfo.BmiHeader.Width, videoInfo.BmiHeader.Height,
+            return DescribeVideoFormat(subtype, bitmapInfoHeader.Width, bitmapInfoHeader.Height,
                 videoInfo.AvgTimePerFrame, "Not reported");
         }
 
         if (mediaType.formatType == FormatType.VideoInfo2)
         {
-            var videoInfo = Marshal.PtrToStructure<VideoInfoHeader2>(mediaType.formatPtr);
-            if (videoInfo.BmiHeader is null)
+            VideoInfoHeader2? videoInfo = Marshal.PtrToStructure<VideoInfoHeader2>(mediaType.formatPtr);
+            if (videoInfo is null || videoInfo.BmiHeader is not { } bitmapInfoHeader)
             {
                 return subtype;
             }
 
-            return DescribeVideoFormat(subtype, videoInfo.BmiHeader.Width, videoInfo.BmiHeader.Height,
+            return DescribeVideoFormat(subtype, bitmapInfoHeader.Width, bitmapInfoHeader.Height,
                 videoInfo.AvgTimePerFrame, videoInfo.InterlaceFlags.ToString());
         }
 
@@ -1060,6 +1066,8 @@ internal sealed class DirectShowPreviewStartDiagnostics
     }
 
     public void CompletePhase(string phase) => Record($"PHASE COMPLETE: {phase}");
+
+    public string CurrentPhase => _currentPhase;
 
     public void LogStartFailure(Exception exception) => LogException("START FAILURE", exception);
 

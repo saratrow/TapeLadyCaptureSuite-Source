@@ -29,6 +29,9 @@ internal sealed class RecordingService : IDisposable
     private string? _activeSegmentPath;
     private int? _lastFfmpegExitCode;
     private bool _preserveSessionFolder;
+    private long _decodedPreviewFrameCount;
+    private long _invalidPreviewFrameCount;
+    private long _lastPreviewFrameUtcTicks;
     private bool _disposed;
 
     public bool IsRecording { get; private set; }
@@ -36,6 +39,16 @@ internal sealed class RecordingService : IDisposable
     public string? FinalOutputPath => _finalOutputPath;
     public long FramesCaptured { get; private set; }
     public long DroppedFrames { get; private set; }
+    public long DecodedPreviewFrameCount => Interlocked.Read(ref _decodedPreviewFrameCount);
+    public long InvalidPreviewFrameCount => Interlocked.Read(ref _invalidPreviewFrameCount);
+    public DateTime? LastPreviewFrameUtc
+    {
+        get
+        {
+            long ticks = Interlocked.Read(ref _lastPreviewFrameUtcTicks);
+            return ticks == 0 ? null : new DateTime(ticks, DateTimeKind.Utc);
+        }
+    }
 
     public event EventHandler<Bitmap>? PreviewFrameReady;
     public event EventHandler? StatisticsChanged;
@@ -77,6 +90,9 @@ internal sealed class RecordingService : IDisposable
         _segmentNumber = 0;
         _lastFfmpegExitCode = null;
         _preserveSessionFolder = false;
+        Interlocked.Exchange(ref _decodedPreviewFrameCount, 0);
+        Interlocked.Exchange(ref _invalidPreviewFrameCount, 0);
+        Interlocked.Exchange(ref _lastPreviewFrameUtcTicks, 0);
         FramesCaptured = 0;
         DroppedFrames = 0;
         IsPaused = false;
@@ -310,7 +326,7 @@ internal sealed class RecordingService : IDisposable
         startInfo.ArgumentList.Add("-an");
         startInfo.ArgumentList.Add("-vf");
         startInfo.ArgumentList.Add(
-            "fps=8,scale=480:360:flags=fast_bilinear,format=yuvj420p");
+            "fps=2,scale=320:240:flags=fast_bilinear,format=yuvj420p");
         startInfo.ArgumentList.Add("-c:v");
         startInfo.ArgumentList.Add("mjpeg");
         startInfo.ArgumentList.Add("-pix_fmt");
@@ -956,10 +972,14 @@ internal sealed class RecordingService : IDisposable
         {
             jpeg.Position = 0;
             using var image = Image.FromStream(jpeg, useEmbeddedColorManagement: false);
-            PreviewFrameReady?.Invoke(this, new Bitmap(image));
+            var frame = new Bitmap(image);
+            Interlocked.Increment(ref _decodedPreviewFrameCount);
+            Interlocked.Exchange(ref _lastPreviewFrameUtcTicks, DateTime.UtcNow.Ticks);
+            PreviewFrameReady?.Invoke(this, frame);
         }
         catch
         {
+            Interlocked.Increment(ref _invalidPreviewFrameCount);
             // Ignore a single incomplete preview frame.
         }
     }
