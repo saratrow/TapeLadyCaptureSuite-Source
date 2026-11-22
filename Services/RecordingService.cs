@@ -294,12 +294,12 @@ internal sealed class RecordingService : IDisposable
         startInfo.ArgumentList.Add("libx264");
         startInfo.ArgumentList.Add("-preset");
         startInfo.ArgumentList.Add("ultrafast");
-        startInfo.ArgumentList.Add("-crf");
-        startInfo.ArgumentList.Add("20");
+        startInfo.ArgumentList.Add("-b:v");
+        startInfo.ArgumentList.Add("1100k");
         startInfo.ArgumentList.Add("-maxrate");
-        startInfo.ArgumentList.Add("3500k");
+        startInfo.ArgumentList.Add("1250k");
         startInfo.ArgumentList.Add("-bufsize");
-        startInfo.ArgumentList.Add("7000k");
+        startInfo.ArgumentList.Add("2500k");
         startInfo.ArgumentList.Add("-pix_fmt");
         startInfo.ArgumentList.Add("yuv420p");
 
@@ -308,7 +308,7 @@ internal sealed class RecordingService : IDisposable
             startInfo.ArgumentList.Add("-c:a");
             startInfo.ArgumentList.Add("aac");
             startInfo.ArgumentList.Add("-b:a");
-            startInfo.ArgumentList.Add("160k");
+            startInfo.ArgumentList.Add("128k");
             startInfo.ArgumentList.Add("-ar");
             startInfo.ArgumentList.Add("48000");
             startInfo.ArgumentList.Add("-ac");
