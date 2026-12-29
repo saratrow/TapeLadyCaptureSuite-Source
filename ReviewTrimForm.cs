@@ -10,7 +10,7 @@ internal sealed class ReviewTrimForm : Form
     private readonly List<CaptureHistoryItem> _historyItems;
     private readonly string _ffmpegPath;
     private readonly Func<bool> _isCaptureActive;
-    private readonly Action _persist;
+    private readonly Func<bool> _persist;
     private readonly ReviewTrimService _trimService = new();
     private readonly SplitContainer _reviewSplit = new();
     private readonly ListView _videos = new();
@@ -42,6 +42,10 @@ internal sealed class ReviewTrimForm : Form
     private readonly Button _blank = new();
     private readonly Button _tvCommercial = new();
     private readonly Button _doNotTransfer = new();
+    private readonly Button _verifySilentSource = new();
+    private readonly Button _retryQuality = new();
+    private readonly Button _resolvePendingCapture = new();
+    private readonly Label _qualityText = new();
     private readonly System.Windows.Forms.Timer _playbackTimer = new();
     private CaptureHistoryItem? _selected;
     private TimeSpan _duration;
@@ -67,7 +71,7 @@ internal sealed class ReviewTrimForm : Form
         List<CaptureHistoryItem> historyItems,
         string ffmpegPath,
         Func<bool> isCaptureActive,
-        Action persist)
+        Func<bool> persist)
     {
         _historyItems = historyItems;
         _ffmpegPath = ffmpegPath;
@@ -350,7 +354,13 @@ internal sealed class ReviewTrimForm : Form
         _blank.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.Blank);
         _tvCommercial.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.TvCommercial);
         _doNotTransfer.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.DoNotTransfer);
-        Button[] operationButtons = [_saveTrim, _noTrim, _skip, _blank, _tvCommercial, _doNotTransfer];
+        ConfigureButton(_verifySilentSource, "Verify Original Is Silent");
+        ConfigureButton(_retryQuality, "Retry QC");
+        ConfigureButton(_resolvePendingCapture, "Resolve Capture Recovery");
+        _verifySilentSource.Click += (_, _) => VerifySilentSource();
+        _retryQuality.Click += (_, _) => RetryQuality();
+        _resolvePendingCapture.Click += (_, _) => ResolvePendingCapture();
+        Button[] operationButtons = [_saveTrim, _noTrim, _skip, _blank, _tvCommercial, _doNotTransfer, _verifySilentSource, _retryQuality, _resolvePendingCapture];
         foreach (Button button in operationButtons)
         {
             button.AutoSize = true;
@@ -363,6 +373,13 @@ internal sealed class ReviewTrimForm : Form
         operations.Controls.Add(_blank);
         operations.Controls.Add(_tvCommercial);
         operations.Controls.Add(_doNotTransfer);
+        operations.Controls.Add(_verifySilentSource);
+        operations.Controls.Add(_retryQuality);
+        operations.Controls.Add(_resolvePendingCapture);
+        _qualityText.AutoSize = true;
+        _qualityText.ForeColor = Color.Gold;
+        _qualityText.MaximumSize = new Size(950, 0);
+        operations.Controls.Add(_qualityText);
 
         layout.Controls.Add(_title, 0, 0);
         layout.Controls.Add(playerSurface, 0, 1);
@@ -420,8 +437,8 @@ internal sealed class ReviewTrimForm : Form
     {
         IEnumerable<CaptureHistoryItem> filtered = _historyItems.Where(item => _filter.SelectedIndex switch
             {
-                0 => IsReviewableNeedsReview(item),
-                1 => item.ReviewStatus != CaptureReviewStatus.NeedsReview,
+                0 => IsReviewableNeedsReview(item) || RecordingQualityPolicy.IsUnresolved(item),
+                1 => item.ReviewStatus != CaptureReviewStatus.NeedsReview && !RecordingQualityPolicy.IsUnresolved(item),
                 _ => true
             });
 
@@ -464,13 +481,18 @@ internal sealed class ReviewTrimForm : Form
             return;
         }
 
+        _selected = item;
         if (!File.Exists(item.OutputPath))
         {
+            _player.Stop();
+            _duration = TimeSpan.Zero;
+            _start = TimeSpan.Zero;
+            _end = TimeSpan.Zero;
+            UpdateSelectedLabels();
             _status.Text = "The selected recording file is missing. It remains in Capture History.";
             return;
         }
 
-        _selected = item;
         _duration = TimeSpan.Zero;
         _start = TimeSpan.Zero;
         _end = TimeSpan.Zero;
@@ -916,6 +938,11 @@ internal sealed class ReviewTrimForm : Form
         {
             return;
         }
+        if (!File.Exists(_selected.OutputPath))
+        {
+            _status.Text = "The recording file is missing and cannot be marked complete.";
+            return;
+        }
 
         if (MessageBox.Show(
                 this,
@@ -942,6 +969,11 @@ internal sealed class ReviewTrimForm : Form
         if (_selected is null || _busy ||
             _selected.ReviewStatus != CaptureReviewStatus.NeedsReview)
         {
+            return;
+        }
+        if (!File.Exists(_selected.OutputPath))
+        {
+            _status.Text = "Use Capture History to resolve a missing recording.";
             return;
         }
 
@@ -1054,6 +1086,7 @@ internal sealed class ReviewTrimForm : Form
         item.TrimMethod = request.Method;
         item.ReviewedAt = DateTime.Now;
         item.FileSizeBytes = File.Exists(item.OutputPath) ? new FileInfo(item.OutputPath).Length : 0;
+        item.Quality = new RecordingQualityResult { AudioExpected = item.Quality?.AudioExpected ?? true };
         _persist();
         RefreshVideoList();
     }
@@ -1122,6 +1155,10 @@ internal sealed class ReviewTrimForm : Form
         ShowWmpSurface();
         _player.Stop();
         _title.Text = "No recordings need review";
+        _qualityText.Text = string.Empty;
+        _verifySilentSource.Enabled = false;
+        _retryQuality.Enabled = false;
+        _resolvePendingCapture.Enabled = false;
         _trimStart.Text = FormatTime(TimeSpan.Zero);
         _trimEnd.Text = FormatTime(TimeSpan.Zero);
         _position.Text = "00:00:00.000 / 00:00:00.000";
@@ -1196,8 +1233,92 @@ internal sealed class ReviewTrimForm : Form
         }
 
         _title.Text = $"{_selected.Customer} - {ResolveVideoTitle(_selected)} ({StatusText(_selected)})";
+        RecordingQualityResult? quality = _selected.Quality;
+        _qualityText.Text = quality is null
+            ? "QC: Pending"
+            : $"QC: {quality.State} - {quality.Details}" +
+              (quality.SilentSections.Count > 0 ? $" Silent sections: {string.Join(", ", quality.SilentSections)}" : "") +
+              (quality.SilentSourceVerified ? " (original silence verified)" : "");
+        _verifySilentSource.Enabled = quality is { State: QualityState.Warning, SilenceWarning: true, OtherWarning: false } &&
+            RecordingQualityPolicy.MatchesFile(_selected, quality) && !quality.SilentSourceVerified;
+        _retryQuality.Enabled = quality is not null && !quality.AwaitingFinalization;
+        _resolvePendingCapture.Enabled = quality?.AwaitingFinalization == true;
         _trimStart.Text = FormatTime(_markerPhase == MarkerEditPhase.FindingStart ? _selectedTimelinePosition : _start);
         _trimEnd.Text = FormatTime(_markerPhase == MarkerEditPhase.FindingEnd ? _selectedTimelinePosition : _end);
+    }
+
+    private void VerifySilentSource()
+    {
+        RecordingQualityResult? quality = _selected?.Quality;
+        if (_selected is null || quality is not { State: QualityState.Warning, SilenceWarning: true, OtherWarning: false } ||
+            !RecordingQualityPolicy.MatchesFile(_selected, quality))
+        {
+            return;
+        }
+        if (MessageBox.Show(this,
+                "Have you verified the original source itself is silent in the flagged section or channel? This does not certify missing streams or corrupt files.",
+                "Verify Original Source", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+        quality.SilentSourceVerified = true;
+        quality.SilentSourceVerifiedAt = DateTime.UtcNow;
+        if (!_persist())
+        {
+            quality.SilentSourceVerified = false;
+            quality.SilentSourceVerifiedAt = null;
+        }
+        RefreshVideoList();
+        UpdateSelectedLabels();
+    }
+
+    private void RetryQuality()
+    {
+        if (_selected?.Quality is not { AwaitingFinalization: false } quality)
+        {
+            return;
+        }
+        RecordingQualityResult replacement = new() { AudioExpected = quality.AudioExpected };
+        _selected.Quality = replacement;
+        if (!_persist())
+        {
+            _selected.Quality = quality;
+        }
+        RefreshVideoList();
+        UpdateSelectedLabels();
+    }
+
+    private void ResolvePendingCapture()
+    {
+        CaptureHistoryItem? item = _selected;
+        if (item?.Quality is not { AwaitingFinalization: true } quality)
+        {
+            return;
+        }
+        bool fileExists = File.Exists(item.OutputPath);
+        string message = fileExists
+            ? "Only continue if you have verified that the file at this path is the recovered recording from this capture, not an older file. It will be analyzed again."
+            : "Only continue if this failed capture has been investigated and there is no finalized recording to retain. This removes its pending history entry but does not delete recovery files.";
+        if (MessageBox.Show(this, message, "Resolve Capture Recovery", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            return;
+        }
+        if (fileExists)
+        {
+            item.Quality = new RecordingQualityResult { AudioExpected = quality.AudioExpected };
+            if (!_persist()) item.Quality = quality;
+        }
+        else
+        {
+            int index = _historyItems.IndexOf(item);
+            if (index < 0) return;
+            _historyItems.RemoveAt(index);
+            if (!_persist()) _historyItems.Insert(index, item);
+            else _selected = null;
+        }
+        RefreshVideoList();
+        if (_selected is not null) UpdateSelectedLabels();
     }
 
     private void CleanOriginals()
@@ -1448,6 +1569,10 @@ internal sealed class ReviewTrimForm : Form
         if (item.ReviewStatus == CaptureReviewStatus.NeedsReview && !File.Exists(item.OutputPath))
         {
             return "Missing File";
+        }
+        if (RecordingQualityPolicy.IsUnresolved(item))
+        {
+            return "QC Verify";
         }
 
         return item.ReviewStatus switch

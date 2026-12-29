@@ -3,9 +3,12 @@ using System.Drawing;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Channels;
 using TapeLadyCaptureSuite.Models;
 
 namespace TapeLadyCaptureSuite.Services;
+
+internal sealed record RecordingPreviewFrame(Bitmap Image, long SegmentGeneration, long Timestamp);
 
 internal sealed class RecordingService : IDisposable
 {
@@ -15,6 +18,7 @@ internal sealed class RecordingService : IDisposable
     private const int GracefulStopTimeoutMilliseconds = 60_000;
     private Process? _process;
     private Task? _previewTask;
+    private Task? _previewDecodeTask;
     private Task? _errorTask;
     private Task? _stallMonitorTask;
     private CancellationTokenSource? _cancellation;
@@ -32,6 +36,11 @@ internal sealed class RecordingService : IDisposable
     private long _decodedPreviewFrameCount;
     private long _invalidPreviewFrameCount;
     private long _lastPreviewFrameUtcTicks;
+    private AudioMeasurement? _audioMeasurement;
+    private long _segmentGeneration;
+    private long _segmentStartedTicks;
+    private long _audioMediaOriginTicks;
+    private long _lastRecordingAudioActivityTicks;
     private bool _disposed;
 
     public bool IsRecording { get; private set; }
@@ -41,6 +50,16 @@ internal sealed class RecordingService : IDisposable
     public long DroppedFrames { get; private set; }
     public long DecodedPreviewFrameCount => Interlocked.Read(ref _decodedPreviewFrameCount);
     public long InvalidPreviewFrameCount => Interlocked.Read(ref _invalidPreviewFrameCount);
+    public AudioMeasurement? LatestAudioMeasurement
+    {
+        get
+        {
+            AudioMeasurement? measurement = Volatile.Read(ref _audioMeasurement);
+            return measurement?.SegmentGeneration == SegmentGeneration ? measurement : null;
+        }
+    }
+    public long SegmentGeneration => Interlocked.Read(ref _segmentGeneration);
+    public long LastRecordingAudioActivityTicks => Interlocked.Read(ref _lastRecordingAudioActivityTicks);
     public DateTime? LastPreviewFrameUtc
     {
         get
@@ -48,9 +67,10 @@ internal sealed class RecordingService : IDisposable
             long ticks = Interlocked.Read(ref _lastPreviewFrameUtcTicks);
             return ticks == 0 ? null : new DateTime(ticks, DateTimeKind.Utc);
         }
+
     }
 
-    public event EventHandler<Bitmap>? PreviewFrameReady;
+    public event EventHandler<RecordingPreviewFrame>? PreviewFrameReady;
     public event EventHandler? StatisticsChanged;
     public event EventHandler<string>? RecordingError;
 
@@ -93,6 +113,7 @@ internal sealed class RecordingService : IDisposable
         Interlocked.Exchange(ref _decodedPreviewFrameCount, 0);
         Interlocked.Exchange(ref _invalidPreviewFrameCount, 0);
         Interlocked.Exchange(ref _lastPreviewFrameUtcTicks, 0);
+        Volatile.Write(ref _audioMeasurement, null);
         FramesCaptured = 0;
         DroppedFrames = 0;
         IsPaused = false;
@@ -130,7 +151,7 @@ internal sealed class RecordingService : IDisposable
         StartSegmentStallMonitor();
     }
 
-    public async Task<string> StopSessionAsync()
+    public async Task<string> StopSessionAsync(Action<string>? beforePromote = null)
     {
         try
         {
@@ -190,6 +211,7 @@ internal sealed class RecordingService : IDisposable
             }
 
             await ValidateMediaFileAsync(stagingPath, "staged final recording");
+            beforePromote?.Invoke(stagingPath);
             PromoteStagedOutput(stagingPath, _finalOutputPath);
 
             CleanupSessionFolder();
@@ -226,6 +248,10 @@ internal sealed class RecordingService : IDisposable
 
     private async Task StartSegmentAsync()
     {
+        Volatile.Write(ref _audioMeasurement, null);
+        Interlocked.Increment(ref _segmentGeneration);
+        Interlocked.Exchange(ref _audioMediaOriginTicks, 0);
+        Interlocked.Exchange(ref _lastRecordingAudioActivityTicks, 0);
         if (string.IsNullOrWhiteSpace(_ffmpegPath) ||
             string.IsNullOrWhiteSpace(_videoDevice) ||
             string.IsNullOrWhiteSpace(_sessionFolder))
@@ -313,6 +339,11 @@ internal sealed class RecordingService : IDisposable
             startInfo.ArgumentList.Add("48000");
             startInfo.ArgumentList.Add("-ac");
             startInfo.ArgumentList.Add("2");
+            startInfo.ArgumentList.Add("-af");
+            startInfo.ArgumentList.Add(
+                "aresample=48000,aformat=channel_layouts=stereo,asetnsamples=n=48000:p=0," +
+                "astats=metadata=1:reset=1:measure_perchannel=Peak_level+RMS_level:measure_overall=none," +
+                "ametadata=mode=print");
         }
 
         startInfo.ArgumentList.Add("-movflags");
@@ -337,6 +368,7 @@ internal sealed class RecordingService : IDisposable
         startInfo.ArgumentList.Add("image2pipe");
         startInfo.ArgumentList.Add("pipe:1");
 
+        Interlocked.Exchange(ref _segmentStartedTicks, Stopwatch.GetTimestamp());
         var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("FFmpeg could not be started.");
 
@@ -351,11 +383,19 @@ internal sealed class RecordingService : IDisposable
         }
 
         _segments.Add(segmentPath);
+        long generation = SegmentGeneration;
+        var frames = Channel.CreateBounded<EncodedPreviewFrame>(new BoundedChannelOptions(1)
+        {
+            SingleReader = true,
+            SingleWriter = true,
+            FullMode = BoundedChannelFullMode.DropOldest
+        });
         _previewTask = Task.Run(
-            () => ReadJpegPreviewAsync(process.StandardOutput.BaseStream, cancellation.Token));
+            () => ReadJpegPreviewAsync(process.StandardOutput.BaseStream, frames.Writer, cancellation.Token));
+        _previewDecodeTask = Task.Run(() => DecodePreviewAsync(frames.Reader, generation, cancellation.Token));
 
         _errorTask = Task.Run(
-            () => ReadErrorOutputAsync(process, cancellation.Token));
+            () => ReadErrorOutputAsync(process, generation, cancellation.Token));
 
         await Task.Delay(900);
 
@@ -797,8 +837,11 @@ internal sealed class RecordingService : IDisposable
 
     private async Task ReadErrorOutputAsync(
         Process process,
+        long generation,
         CancellationToken cancellationToken)
     {
+        var audioParser = new AudioStatisticsParser();
+        bool expectingInputTiming = false;
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -809,8 +852,44 @@ internal sealed class RecordingService : IDisposable
                     break;
                 }
 
-                RememberErrorLine(line);
-                ParseStatistics(line);
+                if (line.StartsWith("Input #0, dshow,", StringComparison.Ordinal))
+                {
+                    expectingInputTiming = true;
+                    RememberErrorLine(line);
+                }
+                else if (expectingInputTiming && line.TrimStart().StartsWith("Duration:", StringComparison.Ordinal))
+                {
+                    expectingInputTiming = false;
+                    if (generation == SegmentGeneration &&
+                        DirectShowAudioClock.TryGetOrigin(line, Interlocked.Read(ref _segmentStartedTicks),
+                            Stopwatch.GetTimestamp(), out long origin))
+                    {
+                        Interlocked.Exchange(ref _audioMediaOriginTicks, origin);
+                    }
+                    RememberErrorLine(line);
+                }
+                else if (line.Contains("Parsed_ametadata_", StringComparison.Ordinal))
+                {
+                    AudioMeasurement? measurement = audioParser.Parse(line);
+                    if (measurement is not null && !measurement.IsDigitalSilence && generation == SegmentGeneration)
+                    {
+                        RememberRecordingAudioActivity(measurement.Timestamp);
+                    }
+                    if (measurement is not null)
+                    {
+                        measurement = AudioStatisticsParser.VerifyRecordingFreshness(
+                            measurement, Interlocked.Read(ref _audioMediaOriginTicks), TimeSpan.FromSeconds(3));
+                    }
+                    if (measurement is not null && generation == SegmentGeneration)
+                    {
+                        Volatile.Write(ref _audioMeasurement, measurement with { SegmentGeneration = generation });
+                    }
+                }
+                else
+                {
+                    RememberErrorLine(line);
+                    ParseStatistics(line);
+                }
             }
 
             if (!_stopping && process.HasExited && process.ExitCode != 0)
@@ -854,6 +933,17 @@ internal sealed class RecordingService : IDisposable
         {
             StatisticsChanged?.Invoke(this, EventArgs.Empty);
         }
+    }
+
+    private void RememberRecordingAudioActivity(long timestamp)
+    {
+        long previous;
+        do
+        {
+            previous = Interlocked.Read(ref _lastRecordingAudioActivityTicks);
+            if (timestamp <= previous) return;
+        }
+        while (Interlocked.CompareExchange(ref _lastRecordingAudioActivityTicks, timestamp, previous) != previous);
     }
 
     private void RememberErrorLine(string line)
@@ -900,56 +990,13 @@ internal sealed class RecordingService : IDisposable
 
     private async Task ReadJpegPreviewAsync(
         Stream stream,
+        ChannelWriter<EncodedPreviewFrame> frames,
         CancellationToken cancellationToken)
     {
-        var buffer = new byte[8192];
-        using var jpeg = new MemoryStream();
-        var collecting = false;
-        var previous = -1;
-
         try
         {
-            while (!cancellationToken.IsCancellationRequested)
-            {
-                var count = await stream.ReadAsync(
-                    buffer.AsMemory(0, buffer.Length),
-                    cancellationToken);
-
-                if (count == 0)
-                {
-                    break;
-                }
-
-                for (var index = 0; index < count; index++)
-                {
-                    var current = buffer[index];
-
-                    if (!collecting)
-                    {
-                        if (previous == 0xFF && current == 0xD8)
-                        {
-                            collecting = true;
-                            jpeg.SetLength(0);
-                            jpeg.WriteByte(0xFF);
-                            jpeg.WriteByte(0xD8);
-                        }
-
-                        previous = current;
-                        continue;
-                    }
-
-                    jpeg.WriteByte(current);
-
-                    if (previous == 0xFF && current == 0xD9)
-                    {
-                        EmitJpeg(jpeg);
-                        collecting = false;
-                        jpeg.SetLength(0);
-                    }
-
-                    previous = current;
-                }
-            }
+            await JpegPreviewPipe.ReadAsync(stream, frames,
+                () => Interlocked.Increment(ref _invalidPreviewFrameCount), cancellationToken);
         }
         catch (OperationCanceledException)
         {
@@ -964,18 +1011,39 @@ internal sealed class RecordingService : IDisposable
                     $"Recording continued, but the live preview stopped: {ex.Message}");
             }
         }
+        finally
+        {
+            frames.TryComplete();
+        }
     }
 
-    private void EmitJpeg(MemoryStream jpeg)
+    private async Task DecodePreviewAsync(ChannelReader<EncodedPreviewFrame> frames, long generation, CancellationToken cancellationToken)
     {
         try
         {
-            jpeg.Position = 0;
+            await foreach (EncodedPreviewFrame frame in frames.ReadAllAsync(cancellationToken))
+            {
+                if (generation == SegmentGeneration)
+                {
+                    EmitJpeg(frame, generation);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    private void EmitJpeg(EncodedPreviewFrame encoded, long generation)
+    {
+        try
+        {
+            using var jpeg = new MemoryStream(encoded.Bytes, writable: false);
             using var image = Image.FromStream(jpeg, useEmbeddedColorManagement: false);
             var frame = new Bitmap(image);
             Interlocked.Increment(ref _decodedPreviewFrameCount);
             Interlocked.Exchange(ref _lastPreviewFrameUtcTicks, DateTime.UtcNow.Ticks);
-            PreviewFrameReady?.Invoke(this, frame);
+            PreviewFrameReady?.Invoke(this, new RecordingPreviewFrame(frame, generation, encoded.Timestamp));
         }
         catch
         {
@@ -1056,7 +1124,7 @@ internal sealed class RecordingService : IDisposable
 
     private async Task AwaitReaderTasksAsync()
     {
-        var tasks = new[] { _previewTask, _errorTask }
+        var tasks = new[] { _previewTask, _previewDecodeTask, _errorTask }
             .Where(task => task is not null)
             .Cast<Task>()
             .ToArray();
@@ -1076,6 +1144,7 @@ internal sealed class RecordingService : IDisposable
         }
 
         _previewTask = null;
+        _previewDecodeTask = null;
         _errorTask = null;
     }
 

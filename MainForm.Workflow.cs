@@ -26,6 +26,8 @@ internal sealed partial class MainForm
     private readonly Label _diskSpaceLabel = new();
     private QueueItem? _activeQueueItem;
     private ReviewTrimForm? _reviewTrimForm;
+    private bool _stateLoadFailed;
+    private bool _stateSaveErrorShown;
     private int _historySortColumn = 1;
     private bool _historySortDescending = true;
     private readonly NewCustomerChoice _newCustomerChoice = new();
@@ -226,7 +228,18 @@ internal sealed partial class MainForm
 
     private void RestoreWorkflowState()
     {
-        var state = AppStateService.Load();
+        AppState state;
+        try
+        {
+            state = AppStateService.Load();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException)
+        {
+            _stateLoadFailed = true;
+            MessageBox.Show(this, $"Saved customer and recording data could not be loaded. Recording and saving are disabled to protect it.\n\n{ex.Message}",
+                "Unable to Load Saved Data", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
         _customers.Clear();
         _customers.AddRange(state.Customers);
         _projects.Clear();
@@ -234,7 +247,9 @@ internal sealed partial class MainForm
         _queueItems.Clear();
         _queueItems.AddRange(state.Queue);
         _historyItems.Clear();
-        _historyItems.AddRange(state.History.OrderByDescending(item => item.CapturedAt).Take(500));
+        _historyItems.AddRange(state.History.OrderByDescending(item => item.CapturedAt));
+        _blankProfiles.Clear();
+        _blankProfiles.AddRange(state.BlankProfiles);
 
         if (!string.IsNullOrWhiteSpace(state.SaveFolder))
         {
@@ -243,6 +258,7 @@ internal sealed partial class MainForm
         TrySelectText(_videoDeviceCombo, state.PreferredVideoDevice);
         RefreshAudioSources();
         RestorePreferredAudioSource(state.PreferredAudioSource, state.PreferredAudioDevice);
+        RefreshBlankProfiles();
         MigrateLegacyOwnership();
         RefreshCustomerProjectSelectors(null, null);
         RefreshQueueList();
@@ -251,8 +267,12 @@ internal sealed partial class MainForm
         UpdateDiskSpaceLabel();
     }
 
-    private void PersistWorkflowState()
+    private bool PersistWorkflowState()
     {
+        if (_stateLoadFailed)
+        {
+            return false;
+        }
         try
         {
             AppStateService.Save(new AppState
@@ -266,12 +286,22 @@ internal sealed partial class MainForm
                 Customers = _customers,
                 Projects = _projects,
                 Queue = _queueItems,
-                History = _historyItems
+                History = _historyItems,
+                BlankProfiles = _blankProfiles
             });
+            _stateSaveErrorShown = false;
+            return true;
         }
         catch (Exception ex)
         {
             Debug.WriteLine(ex);
+            if (!_stateSaveErrorShown)
+            {
+                _stateSaveErrorShown = true;
+                MessageBox.Show(this, $"Changes could not be saved. Do not rely on project or QC status until saving succeeds.\n\n{ex.Message}",
+                    "Unable to Save Data", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            return false;
         }
     }
 
@@ -381,7 +411,7 @@ internal sealed partial class MainForm
             item.OutputPath = savedPath;
         }
 
-        var historyItem = _activeRewriteHistoryItem;
+        var historyItem = _activeRewriteHistoryItem ?? _activePendingHistoryItem;
         var previousOriginalBackupPath = _activeReplacementOriginalBackupPath;
         if (historyItem is null)
         {
@@ -414,8 +444,17 @@ internal sealed partial class MainForm
         historyItem.TrimMethod = null;
         historyItem.ReviewedAt = null;
         historyItem.DiscardedAt = null;
+        historyItem.Quality = new RecordingQualityResult
+        {
+            AudioExpected = _activePendingHistoryItem?.Quality?.AudioExpected ?? true
+        };
+        if (_activePendingHistoryItem is not null && !ReferenceEquals(historyItem, _activePendingHistoryItem))
+        {
+            _historyItems.Remove(_activePendingHistoryItem);
+        }
 
         _activeQueueItem = null;
+        _activePendingHistoryItem = null;
         _activeRewriteHistoryItem = null;
         _activeReplacementOriginalBackupPath = null;
         RefreshQueueList();
@@ -583,6 +622,10 @@ internal sealed partial class MainForm
         {
             return "Missing File";
         }
+        if (RecordingQualityPolicy.IsUnresolved(item))
+        {
+            return "QC Verify";
+        }
 
         return item.ReviewStatus switch
         {
@@ -599,7 +642,7 @@ internal sealed partial class MainForm
 
     private void UpdateReviewVideosButton()
     {
-        int needsReview = _historyItems.Count(IsReviewableNeedsReview);
+        int needsReview = _historyItems.Count(item => IsReviewableNeedsReview(item) || RecordingQualityPolicy.IsUnresolved(item));
         _reviewVideosButton.Text = $"Review Videos ({needsReview})";
     }
 
@@ -631,8 +674,9 @@ internal sealed partial class MainForm
             () => _captureState is CaptureUiState.Recording or CaptureUiState.Paused or CaptureUiState.Finalizing,
             () =>
             {
-                PersistWorkflowState();
+                bool saved = PersistWorkflowState();
                 RefreshHistoryList();
+                return saved;
             });
         _reviewTrimForm.FrameAccurateTrimRequested += (_, request) => _reviewWorkQueue.Enqueue(request);
         _reviewTrimForm.FormClosed += (_, _) => _reviewTrimForm = null;
@@ -655,6 +699,7 @@ internal sealed partial class MainForm
                 item.TrimMethod = TrimMethod.FrameAccurate;
                 item.ReviewedAt = DateTime.Now;
                 item.FileSizeBytes = File.Exists(item.OutputPath) ? new FileInfo(item.OutputPath).Length : 0;
+                item.Quality = new RecordingQualityResult { AudioExpected = item.Quality?.AudioExpected ?? true };
                 PersistWorkflowState();
                 RefreshHistoryList();
             }
@@ -1074,6 +1119,10 @@ internal sealed partial class MainForm
 
     private void ShowCustomerProjectManager()
     {
+        if (_stateLoadFailed || !PersistWorkflowState())
+        {
+            return;
+        }
         bool statePersistedByCallback = false;
         using var manager = new CustomerProjectForm(
             _customers,

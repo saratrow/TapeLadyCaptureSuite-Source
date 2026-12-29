@@ -16,7 +16,7 @@
 
   <ItemGroup>
     <Compile Include="**\*.cs"
-             Exclude="bin\**\*;obj\**\*" />
+             Exclude="bin\**\*;obj\**\*;Tests\**\*" />
   </ItemGroup>
 
   <ItemGroup>

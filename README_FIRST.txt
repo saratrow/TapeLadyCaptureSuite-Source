@@ -75,8 +75,8 @@ Default format:
 • AAC audio
 • 640 × 480 square-pixel 4:3 SD
 • Deinterlaced for normal playback on modern TVs/computers
-• Quality-based encoding with a 3.5 Mbps ceiling
-• 160 kbps stereo audio
+• 1100 kbps video, 1250 kbps maxrate, 2500 kbps buffer
+• 128 kbps stereo AAC audio
 
 The original VHS is SD. This build intentionally does not inflate it to HD.
 
@@ -85,6 +85,28 @@ PAUSE / RESUME
 Pause safely closes the current MP4 segment.
 Resume begins another matching segment.
 Stop joins all segments without re-encoding them.
+
+BLANK SCREEN AND AUDIO QUALITY
+------------------------------
+Blank auto-stop is off until a matching profile is selected and explicitly
+enabled. To learn a profile, start a test recording with the playback device
+showing its known standby screen, select Learn Blank Screen, and confirm the
+profile after ten stable samples. Select that profile before enabling blank
+auto-stop on a later recording. A different playback device needs its own
+profile. Blank auto-stop turns off again when recording ends.
+
+Even a calibrated screen can be indistinguishable from silent, stationary
+footage. Leave blank auto-stop off for irreplaceable material. Unavailable
+or stale video/audio monitoring prevents blank auto-stop. The recording
+monitor only permits blank auto-stop with fresh digital silence on both
+channels; analog noise may therefore prevent automatic stopping.
+
+The recording audio warning is non-blocking. After finalization, quality
+analysis runs when capture is idle. Review & Trim shows pending and warning
+states and allows retrying QC. Confirm a silent source only after checking
+the original source. Unresolved quality warnings block project completion
+and delivery. A failed or interrupted finalization remains in history for
+recovery; do not delete the hidden recovery folder.
 
 TEMPORARY FILES
 ---------------

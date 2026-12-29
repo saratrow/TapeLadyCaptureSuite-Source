@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="..\Models\WorkflowModels.cs" Link="WorkflowModels.cs" />
+    <Compile Include="..\Models\AudioSourceInfo.cs" Link="AudioSourceInfo.cs" />
+    <Compile Include="..\Services\AudioStatistics.cs" Link="AudioStatistics.cs" />
+    <Compile Include="..\Services\BlankScreenDetection.cs" Link="BlankScreenDetection.cs" />
+    <Compile Include="..\Services\RecordingQualityService.cs" Link="RecordingQualityService.cs" />
+    <Compile Include="..\Services\QualityProcessJob.cs" Link="QualityProcessJob.cs" />
+    <Compile Include="..\Services\JpegPreviewPipe.cs" Link="JpegPreviewPipe.cs" />
+    <Compile Include="..\Services\RecordingService.cs" Link="RecordingService.cs" />
+    <Compile Include="..\Services\AppStateService.cs" Link="AppStateService.cs" />
+    <Compile Include="..\Services\ProjectDeliveryService.cs" Link="ProjectDeliveryService.cs" />
+    <Compile Include="..\Services\RemovableDriveService.cs" Link="RemovableDriveService.cs" />
+  </ItemGroup>
+</Project>

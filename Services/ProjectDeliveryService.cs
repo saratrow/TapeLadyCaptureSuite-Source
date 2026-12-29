@@ -27,6 +27,11 @@ internal static class ProjectDeliveryService
     {
         var projectHistory = historyItems.Where(item => item.ProjectId == project.Id).ToList();
         var reasons = new List<string>();
+        int unresolvedQuality = RecordingQualityPolicy.UnresolvedForProject(project, projectHistory).Count;
+        if (unresolvedQuality > 0)
+        {
+            reasons.Add($"Delivery is blocked because {unresolvedQuality} recording(s) have unresolved quality warnings.");
+        }
         if (!project.IsCompleted)
         {
             reasons.Add("Delivery is available only after the project is marked complete.");

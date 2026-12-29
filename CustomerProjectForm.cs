@@ -547,6 +547,10 @@ internal sealed class CustomerProjectForm : Form
         {
             return;
         }
+        if (!EnsureQualityResolved(project))
+        {
+            return;
+        }
 
         var customer = _customers.FirstOrDefault(item => item.Id == project.CustomerId);
         var recordings = _historyItems.Where(item => item.ProjectId == project.Id).ToList();
@@ -631,6 +635,10 @@ internal sealed class CustomerProjectForm : Form
         {
             return;
         }
+        if (!EnsureQualityResolved(project))
+        {
+            return;
+        }
 
         string confirmation =
             $"Customer project: {project.DisplayName}\n\n" +
@@ -663,6 +671,18 @@ internal sealed class CustomerProjectForm : Form
             "Manual Delivery Recorded",
             MessageBoxButtons.OK,
             MessageBoxIcon.Information);
+    }
+
+    private bool EnsureQualityResolved(CustomerProject project)
+    {
+        int unresolved = RecordingQualityPolicy.UnresolvedForProject(project, _historyItems).Count;
+        if (unresolved == 0)
+        {
+            return true;
+        }
+        MessageBox.Show(this, $"{unresolved} recording(s) have pending or unresolved audio quality checks. Resolve them in Review & Trim before completing this project.",
+            "Audio Verification Required", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        return false;
     }
 
     private void DeleteEmptyProject()

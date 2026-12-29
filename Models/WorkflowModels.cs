@@ -72,6 +72,61 @@ internal sealed class CaptureHistoryItem
     public TrimMethod? TrimMethod { get; set; }
     public DateTime? ReviewedAt { get; set; }
     public DateTime? DiscardedAt { get; set; }
+    public RecordingQualityResult? Quality { get; set; }
+}
+
+internal enum QualityState
+{
+    Pending,
+    Passed,
+    Warning,
+    Failed,
+    Unavailable
+}
+
+internal sealed class RecordingQualityResult
+{
+    public QualityState State { get; set; } = QualityState.Pending;
+    public bool AudioExpected { get; set; } = true;
+    public bool HasVideo { get; set; }
+    public bool HasAudio { get; set; }
+    public bool SilenceWarning { get; set; }
+    public bool OtherWarning { get; set; }
+    public bool SilentSourceVerified { get; set; }
+    public DateTime? SilentSourceVerifiedAt { get; set; }
+    public DateTime? AnalyzedAt { get; set; }
+    public long FileSizeBytes { get; set; }
+    public DateTime FileModifiedUtc { get; set; }
+    public double? VideoDurationSeconds { get; set; }
+    public double? AudioDurationSeconds { get; set; }
+    public double? LeftPeakDb { get; set; }
+    public double? LeftRmsDb { get; set; }
+    public double? RightPeakDb { get; set; }
+    public double? RightRmsDb { get; set; }
+    public string Details { get; set; } = "Quality analysis pending.";
+    public List<string> SilentSections { get; set; } = [];
+    public bool AwaitingFinalization { get; set; }
+    public string? PromotionStagingPath { get; set; }
+    public long PromotionSizeBytes { get; set; }
+    public DateTime PromotionModifiedUtc { get; set; }
+    public long? PreviousSizeBytes { get; set; }
+    public DateTime? PreviousModifiedUtc { get; set; }
+}
+
+internal sealed class BlankScreenProfile
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public int Version { get; set; } = 1;
+    public string Name { get; set; } = string.Empty;
+    public string VideoDevice { get; set; } = string.Empty;
+    public string Input { get; set; } = string.Empty;
+    public DateTime LearnedAt { get; set; }
+    public double Red { get; set; }
+    public double Green { get; set; }
+    public double Blue { get; set; }
+    public double ColorVariation { get; set; }
+    public double EdgeDetail { get; set; }
+    public override string ToString() => Name;
 }
 
 internal enum CaptureReviewStatus
@@ -105,4 +160,5 @@ internal sealed class AppState
     public List<CustomerProject> Projects { get; set; } = [];
     public List<QueueItem> Queue { get; set; } = [];
     public List<CaptureHistoryItem> History { get; set; } = [];
+    public List<BlankScreenProfile> BlankProfiles { get; set; } = [];
 }
