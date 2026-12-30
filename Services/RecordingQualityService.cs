@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using TapeLadyCaptureSuite.Models;
 
 namespace TapeLadyCaptureSuite.Services;
@@ -10,7 +11,7 @@ internal static class RecordingQualityPolicy
     public static bool IsUnresolved(CaptureHistoryItem item)
     {
         RecordingQualityResult? quality = item.Quality;
-        if (quality is null || quality.AwaitingFinalization ||
+        if (item.PendingReviewPromotion is not null || quality is null || quality.AwaitingFinalization ||
             quality.State is not (QualityState.Passed or QualityState.Warning) ||
             !quality.AnalyzedAt.HasValue || !quality.HasVideo ||
             (quality.AudioExpected && !quality.HasAudio) ||
@@ -70,7 +71,8 @@ internal static class RecordingQualityPolicy
 internal sealed class RecordingQualityService
 {
     public async Task<RecordingQualityResult> AnalyzeAsync(
-        string ffmpegPath, string path, bool audioExpected, CancellationToken cancellationToken)
+        string ffmpegPath, string path, bool audioExpected, CancellationToken cancellationToken,
+        IReadOnlyList<BlankScreenProfile>? blankSignatures = null)
     {
         var result = new RecordingQualityResult { AudioExpected = audioExpected };
         var original = new FileInfo(path);
@@ -146,6 +148,7 @@ internal sealed class RecordingQualityService
 
         var parser = new AudioStatisticsParser();
         int samples = 0;
+        bool audioTimelineValid = true;
         int silentRun = 0;
         int silentStart = 0;
         int leftRun = 0, leftStart = 0, rightRun = 0, rightStart = 0, activeWindows = 0;
@@ -158,6 +161,9 @@ internal sealed class RecordingQualityService
             {
                 return;
             }
+            if (!measurement.MediaStartSeconds.HasValue ||
+                Math.Abs(measurement.MediaStartSeconds.Value - samples) > 0.01)
+                audioTimelineValid = false;
             samples++;
             double leftRms = Math.Max(-120, measurement.LeftRmsDb);
             double rightRms = Math.Max(-120, measurement.RightRmsDb);
@@ -216,6 +222,16 @@ internal sealed class RecordingQualityService
             result.LeftRmsDb = 10 * Math.Log10(leftPower / samples);
             result.RightRmsDb = 10 * Math.Log10(rightPower / samples);
             result.SilenceWarning = activeWindows == 0 || result.SilentSections.Count > 0;
+            if (activeWindows == 0 && result.SilentSections.Count == 0)
+                result.SilentSections.Add($"Both: 0s - {samples}s");
+            if (audioTimelineValid && result.SilentSections.Count is > 0 and < 500 &&
+                blankSignatures is { Count: > 0 })
+            {
+                var blankIntervals = await FindBlankIntervalsAsync(ffmpegPath, path, blankSignatures, cancellationToken);
+                result.SilentSections = ExcludeConfirmedBlank(result.SilentSections, blankIntervals);
+                result.SilenceWarning = result.SilentSections.Count > 0;
+            }
+            result.SilentSections = DistinguishChannels(result.SilentSections);
             if (!result.VideoDurationSeconds.HasValue || !result.AudioDurationSeconds.HasValue)
             {
                 result.OtherWarning = true;
@@ -255,6 +271,177 @@ internal sealed class RecordingQualityService
         }
     }
 
+        internal static List<string> DistinguishChannels(IEnumerable<string> sections)
+        {
+            string[] all = sections.ToArray();
+            var both = new List<(int Start, int End)>();
+            foreach (string section in all)
+            {
+                Match match = Regex.Match(section, @"^Both: (\d+)s - (\d+)s$");
+                if (match.Success && int.TryParse(match.Groups[1].Value, out int start) &&
+                    int.TryParse(match.Groups[2].Value, out int end) && end > start)
+                    both.Add((start, end));
+            }
+            var result = new List<string>();
+            foreach (string section in all)
+            {
+                Match match = Regex.Match(section, @"^(Left|Right): (\d+)s - (\d+)s$");
+                if (!match.Success || !int.TryParse(match.Groups[2].Value, out int start) ||
+                    !int.TryParse(match.Groups[3].Value, out int end) || end <= start)
+                {
+                    result.Add(section);
+                    continue;
+                }
+                var remaining = new List<(int Start, int End)> { (start, end) };
+                foreach ((int from, int to) in both)
+                {
+                    var next = new List<(int Start, int End)>();
+                    foreach ((int left, int right) in remaining)
+                    {
+                        if (from >= right || to <= left) next.Add((left, right));
+                        else
+                        {
+                            if (left < from) next.Add((left, from));
+                            if (to < right) next.Add((to, right));
+                        }
+                    }
+                    remaining = next;
+                }
+                result.AddRange(remaining.Select(item => $"{match.Groups[1].Value}: {item.Start}s - {item.End}s"));
+            }
+            return result;
+        }
+
+        internal static List<string> ExcludeConfirmedBlank(
+            IEnumerable<string> sections, IReadOnlyList<(double Start, double End)> blankIntervals)
+        {
+            string[] allSections = sections.ToArray();
+            var silentBoth = new List<(double Start, double End)>();
+            foreach (string section in allSections)
+            {
+                Match both = Regex.Match(section, @"^Both: (\d+)s - (\d+)s$");
+                if (both.Success && int.TryParse(both.Groups[1].Value, out int from) &&
+                    int.TryParse(both.Groups[2].Value, out int to) && to > from)
+                    silentBoth.Add((from, to));
+            }
+            var expectedSilence = (from video in blankIntervals
+                                   from audio in silentBoth
+                                   let start = Math.Max(video.Start, audio.Start)
+                                   let end = Math.Min(video.End, audio.End)
+                                   where end > start
+                                   select (Start: start, End: end)).ToArray();
+            var result = new List<string>();
+            foreach (string section in allSections)
+            {
+                Match match = Regex.Match(section, @"^(Both|Left|Right): (\d+)s - (\d+)s$");
+                if (!match.Success || !int.TryParse(match.Groups[2].Value, out int start) ||
+                    !int.TryParse(match.Groups[3].Value, out int end) || end <= start)
+                {
+                    result.Add(section);
+                    continue;
+                }
+                var remaining = new List<(int Start, int End)> { (start, end) };
+                foreach ((double blankStart, double blankEnd) in expectedSilence)
+                {
+                    int safeStart = (int)Math.Ceiling(blankStart);
+                    int safeEnd = (int)Math.Floor(blankEnd);
+                    if (safeEnd <= safeStart) continue;
+                    var next = new List<(int Start, int End)>();
+                    foreach ((int from, int to) in remaining)
+                    {
+                        if (safeStart >= to || safeEnd <= from) next.Add((from, to));
+                        else
+                        {
+                            if (from < safeStart) next.Add((from, safeStart));
+                            if (safeEnd < to) next.Add((safeEnd, to));
+                        }
+                    }
+                    remaining = next;
+                }
+                result.AddRange(remaining.Select(item => $"{match.Groups[1].Value}: {item.Start}s - {item.End}s"));
+            }
+            return result;
+        }
+
+        private static async Task<List<(double Start, double End)>> FindBlankIntervalsAsync(
+            string ffmpegPath, string path, IReadOnlyList<BlankScreenProfile> signatures, CancellationToken token)
+        {
+            var info = NewProcess(ffmpegPath);
+            foreach (string argument in new[] { "-hide_banner", "-nostats", "-v", "info", "-xerror",
+                         "-threads", "1", "-filter_threads", "1", "-i", path, "-map", "0:v:0",
+                         "-vf", "scale=32:24:flags=neighbor,format=rgb24,showinfo",
+                         "-fps_mode", "passthrough", "-threads:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1" })
+                info.ArgumentList.Add(argument);
+
+            token.ThrowIfCancellationRequested();
+            using var job = new QualityProcessJob();
+            using var process = Process.Start(info) ?? throw new InvalidOperationException("FFmpeg blank-video analysis could not start.");
+            await AttachOrStopAsync(job, process);
+            using CancellationTokenRegistration registration = token.Register(() => TryStop(process));
+            var times = new List<double>();
+            var errors = new StringBuilder();
+            Task stderr = Task.Run(async () =>
+            {
+                while (await process.StandardError.ReadLineAsync(token) is { } line)
+                {
+                    if (line.Contains("Parsed_showinfo_", StringComparison.Ordinal))
+                    {
+                        Match match = Regex.Match(line, @"\bn:\s*(\d+)\s+pts:.*?\bpts_time:\s*([^\s]+)");
+                        if (match.Success && int.TryParse(match.Groups[1].Value, out int index) && index == times.Count &&
+                            double.TryParse(match.Groups[2].Value, System.Globalization.NumberStyles.Float,
+                                System.Globalization.CultureInfo.InvariantCulture, out double time) && double.IsFinite(time))
+                            times.Add(time);
+                    }
+                    if (line.Contains("error", StringComparison.OrdinalIgnoreCase) && errors.Length < 4096)
+                        errors.AppendLine(line);
+                }
+            }, token);
+            var blank = new List<bool>();
+            BlankFrameFeatures? previous = null;
+            byte[] current = new byte[32 * 24 * 3], spare = new byte[32 * 24 * 3];
+            try
+            {
+                while (true)
+                {
+                    int count = await process.StandardOutput.BaseStream.ReadAtLeastAsync(current, current.Length, false, token);
+                    if (count == 0) break;
+                    if (count != current.Length) throw new InvalidDataException("Incomplete decoded video frame during QC.");
+                    BlankFrameFeatures features = BlankScreenDetection.AnalyzeSamples(current, previous);
+                    BlankFrameFeatures assessmentFeatures = previous is null ? features with { FrameDifference = 0 } : features;
+                    blank.Add(BlankScreenDetection.Assess(assessmentFeatures, signatures, null).Classification == BlankClassification.BlankCandidate);
+                    previous = features;
+                    (current, spare) = (spare, current);
+                }
+                await process.WaitForExitAsync(token);
+                await stderr;
+                token.ThrowIfCancellationRequested();
+                if (process.ExitCode != 0) throw new InvalidDataException($"Blank-video analysis failed: {errors}");
+                var intervals = new List<(double Start, double End)>();
+                if (times.Count != blank.Count || times.Count == 0) return intervals;
+                int runStart = -1;
+                for (int i = 0; i < times.Count; i++)
+                {
+                    bool continuous = i > 0 && times[i] > times[i - 1] && times[i] - times[i - 1] <= 0.100001;
+                    if (!blank[i] || !continuous)
+                    {
+                        if (runStart >= 0 && i > runStart && times[i - 1] - times[runStart] >= 5)
+                            intervals.Add((times[runStart], continuous ? times[i] : times[i - 1]));
+                        runStart = -1;
+                    }
+                    if (blank[i] && runStart < 0) runStart = i;
+                }
+                if (runStart >= 0 && times[^1] - times[runStart] >= 5)
+                {
+                    double frameDuration = times.Count > 1 ? times[^1] - times[^2] : 0;
+                    intervals.Add((times[runStart], times[^1] + Math.Clamp(frameDuration, 0, 0.1)));
+                }
+                return intervals;
+            }
+            finally
+            {
+                if (token.IsCancellationRequested) await EnsureStoppedAsync(process);
+            }
+        }
     private static double? ReadDuration(JsonElement element)
     {
         if (element.TryGetProperty("duration", out JsonElement duration) &&

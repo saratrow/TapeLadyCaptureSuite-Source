@@ -36,7 +36,8 @@ internal sealed partial class MainForm : Form
     private readonly NumericUpDown _stopAfterHours = new();
     private readonly NumericUpDown _stopAfterMinutes = new();
     private readonly CheckBox _stopAfterBlankEnabled = new();
-    private readonly ComboBox _blankProfileCombo = new();
+    private readonly ComboBox _equipmentProfileCombo = new();
+    private readonly Button _manageEquipmentButton = new();
     private readonly Button _learnBlankButton = new();
     private readonly NumericUpDown _stopAfterBlankHours = new();
     private readonly NumericUpDown _stopAfterBlankMinutes = new();
@@ -84,17 +85,24 @@ internal sealed partial class MainForm : Form
     private bool _audioActivityDetected;
     private bool _audioSelectionNeedsConfirmation;
     private readonly List<BlankScreenProfile> _blankProfiles = [];
+    private readonly List<BlankEquipmentProfile> _equipmentProfiles = [];
+    private readonly List<BlankEquipmentSelection> _equipmentSelections = [];
+    private bool _legacyBlankProfilesMigrated;
+    private bool _refreshingEquipmentProfiles;
+    private readonly BlankScreenTimer _blankTimer = new();
     private readonly List<BlankFrameFeatures> _calibrationFrames = [];
+    private readonly List<AudioMeasurement> _calibrationAudio = [];
     private string? _calibrationName;
+    private Guid? _calibrationEquipmentId;
     private bool _calibrationConfirming;
     private BlankFrameFeatures? _previousBlankFrame;
     private long _lastClassifiedFrameTicks;
-    private long _blankStartedTicks;
     private long _quietAudioSinceTicks;
     private long _leftQuietSinceTicks;
     private long _rightQuietSinceTicks;
     private int _recordingPreviewPending;
     private BlankClassification _blankClassification;
+    private Guid? _classifiedBlankProfile;
 
     private static readonly TimeSpan BlankSampleInterval = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan BlankDiagnosticsLogInterval = TimeSpan.FromSeconds(10);
@@ -679,19 +687,19 @@ internal sealed partial class MainForm : Form
         panel.SetColumnSpan(autoStopPanel, 4);
 
         var profiles = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty };
-        profiles.Controls.Add(new Label { Text = "Blank profile:", ForeColor = Color.Silver, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
-        _blankProfileCombo.DropDownStyle = ComboBoxStyle.DropDownList;
-        _blankProfileCombo.Width = 220;
-        _blankProfileCombo.SelectedIndexChanged += (_, _) =>
-        {
-            _stopAfterBlankEnabled.Checked = false;
-            ResetBlankEvidence();
-        };
-        profiles.Controls.Add(_blankProfileCombo);
+        profiles.Controls.Add(new Label { Text = "Equipment:", ForeColor = Color.Silver, AutoSize = true, Margin = new Padding(0, 6, 4, 0) });
+        _equipmentProfileCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+        _equipmentProfileCombo.Width = 210;
+        _equipmentProfileCombo.SelectionChangeCommitted += (_, _) => RememberEquipmentSelection();
+        profiles.Controls.Add(_equipmentProfileCombo);
         _learnBlankButton.Text = "Learn Blank Screen";
         _learnBlankButton.AutoSize = true;
         _learnBlankButton.Click += (_, _) => BeginBlankCalibration();
         profiles.Controls.Add(_learnBlankButton);
+        _manageEquipmentButton.Text = "Manage...";
+        _manageEquipmentButton.AutoSize = true;
+        _manageEquipmentButton.Click += (_, _) => ManageEquipment();
+        profiles.Controls.Add(_manageEquipmentButton);
         panel.Controls.Add(profiles, 1, 2);
         panel.SetColumnSpan(profiles, 4);
 
@@ -754,9 +762,15 @@ internal sealed partial class MainForm : Form
                 ResetBlankEvidence();
                 return;
             }
-            if (!IsCurrentBlankProfile(_blankProfileCombo.SelectedItem as BlankScreenProfile) ||
-                MessageBox.Show(this,
-                    "Automatic blank stop can mistake silent, stationary footage for a standby screen. Use it only with the selected calibrated playback device. Continue?",
+            if (GetSelectedBlankProfiles().Count == 0)
+            {
+                _stopAfterBlankEnabled.Checked = false;
+                MessageBox.Show(this, "Select equipment and learn a blank screen before enabling blank auto-stop.",
+                    "Enable Blank Auto-Stop", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (MessageBox.Show(this,
+                    "Automatic blank stop can mistake silent, stationary footage for a standby screen. Use it only with the selected equipment. Continue?",
                     "Enable Blank Auto-Stop", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
                     MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             {
@@ -868,6 +882,7 @@ internal sealed partial class MainForm : Form
         _audioDeviceCombo.SelectionChangeCommitted += (_, _) =>
         {
             _audioSelectionNeedsConfirmation = false;
+            RefreshBlankProfiles();
             UpdateAudioActivityStatus();
         };
 
@@ -1686,7 +1701,11 @@ internal sealed partial class MainForm : Form
             LockRecordingControls(true);
             _pauseStarted = DateTime.Now;
             _calibrationName = null;
+            _calibrationEquipmentId = null;
+            _equipmentProfileCombo.Enabled = true;
             _calibrationFrames.Clear();
+            _calibrationAudio.Clear();
+            _learnBlankButton.Text = "Learn Blank Screen";
             ResetBlankEvidence();
             await _recordingService.PauseAsync();
             SetUiState(CaptureUiState.Paused);
@@ -1820,7 +1839,11 @@ internal sealed partial class MainForm : Form
         _autoStopRequested = false;
         _contentDetected = false;
         _calibrationName = null;
+        _calibrationEquipmentId = null;
+        _equipmentProfileCombo.Enabled = true;
         _calibrationFrames.Clear();
+        _calibrationAudio.Clear();
+        _learnBlankButton.Text = "Learn Blank Screen";
         _quietAudioSinceTicks = 0;
         _lastBlankSample = DateTime.MinValue;
         _lastBlankDiagnosticsLogUtc = DateTime.MinValue;
@@ -1854,16 +1877,16 @@ internal sealed partial class MainForm : Form
             return;
         }
 
-        ResetBlankTimerAfterAudioActivity();
-        if (!HasFreshBlankEvidence())
+        DrainBlankAudio();
+        string? blocked = BlankMonitoringBlockReason(_classifiedBlankProfile, false);
+        if (blocked is not null && _blankTimer.IsActive)
         {
-            _blankStartedTicks = 0;
-            return;
+            _blankTimer.Reset();
+            WriteBlankDiagnostics("timer reset: " + blocked);
         }
 
-        if (_contentDetected && _blankStartedTicks != 0 &&
-            GetBlankElapsed() >=
-            TimeSpan.FromMinutes(GetBlankStopAfterMinutes()))
+        if (_blankTimer.ShouldStop(_contentDetected, HasFreshBlankEvidence(),
+                TimeSpan.FromMinutes(GetBlankStopAfterMinutes()), Stopwatch.GetTimestamp()))
         {
             _autoStopRequested = true;
             WriteBlankDiagnostics("auto-stop triggered");
@@ -1889,7 +1912,7 @@ internal sealed partial class MainForm : Form
 
         if (_calibrationName is not null)
         {
-            _engineText.Text = $"Learning standby profile: {_calibrationFrames.Count} / 10 stable samples";
+            _engineText.Text = $"Learning standby: {_calibrationFrames.Count} / 10 video, {_calibrationAudio.Count} / 5 audio samples";
             return;
         }
         if (!_stopAfterBlankEnabled.Checked)
@@ -1908,7 +1931,7 @@ internal sealed partial class MainForm : Form
 
     private TimeSpan GetBlankElapsed()
     {
-        return _blankStartedTicks == 0 ? TimeSpan.Zero : Stopwatch.GetElapsedTime(_blankStartedTicks);
+        return _blankTimer.GetElapsed(Stopwatch.GetTimestamp());
     }
 
     private int GetStopAfterMinutes() =>
@@ -1991,9 +2014,11 @@ internal sealed partial class MainForm : Form
         while (true)
         {
             var title = _tapeLabelText.Text;
+            string finishedPath;
             try
             {
-                outputPath = BuildOutputPath();
+                finishedPath = BuildOutputPath();
+                outputPath = CaptureFileLayout.OriginalPath(finishedPath);
             }
             catch (Exception ex)
             {
@@ -2001,43 +2026,20 @@ internal sealed partial class MainForm : Form
                 return false;
             }
 
-            var requestedOutputPath = outputPath;
             var titleDuplicate = _historyItems.FirstOrDefault(item =>
                 item.ProjectId == SelectedProject!.Id &&
                 string.Equals(item.TapeLabel, title, StringComparison.OrdinalIgnoreCase));
+            string originalPath = outputPath;
             var pathDuplicate = _historyItems.FirstOrDefault(item =>
                 item.ProjectId == SelectedProject!.Id &&
-                string.Equals(item.OutputPath, requestedOutputPath, StringComparison.OrdinalIgnoreCase));
-            if (titleDuplicate is not null || pathDuplicate is not null || File.Exists(requestedOutputPath))
+                (string.Equals(item.OutputPath, originalPath, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(item.OutputPath, finishedPath, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(item.FinishedOutputPath, finishedPath, StringComparison.OrdinalIgnoreCase)));
+            if (titleDuplicate is not null || pathDuplicate is not null ||
+                File.Exists(outputPath) || File.Exists(finishedPath))
             {
-                switch (ShowDuplicateTitleDialog(title, requestedOutputPath))
-                {
-                    case DuplicateTitleChoice.RewriteExisting:
-                        if (MessageBox.Show(
-                                this,
-                                $"This will replace the existing recording at {Path.GetFileName(requestedOutputPath)}. " +
-                                "After the new recording successfully finalizes, the previous recording version and its old pre-trim backup will no longer be retained. Are you sure?",
-                                "Replace Existing Recording",
-                                MessageBoxButtons.YesNo,
-                                MessageBoxIcon.Warning,
-                                MessageBoxDefaultButton.Button2) == DialogResult.Yes)
-                        {
-                            _activeRewriteHistoryItem = titleDuplicate ?? pathDuplicate;
-                            _activeReplacementOriginalBackupPath = _activeRewriteHistoryItem?.OriginalBackupPath;
-                            return true;
-                        }
-                        return false;
-
-                    case DuplicateTitleChoice.RenameNewRecording:
-                        if (!TryRenameTapeTitle(title))
-                        {
-                            return false;
-                        }
-                        continue;
-
-                    default:
-                        return false;
-                }
+                _tapeLabelText.Text = GetSuggestedTitle(title);
+                continue;
             }
 
             return true;
@@ -2073,7 +2075,9 @@ internal sealed partial class MainForm : Form
 
             try
             {
-                if (!File.Exists(BuildOutputPath(SelectedCustomer!, SelectedProject!, candidate)))
+                string path = BuildOutputPath(SelectedCustomer!, SelectedProject!, candidate);
+                if (!File.Exists(path) && !File.Exists(CaptureFileLayout.OriginalPath(path)) &&
+                    !_historyItems.Any(item => string.Equals(item.FinishedOutputPath, path, StringComparison.OrdinalIgnoreCase)))
                 {
                     return candidate;
                 }
@@ -2424,6 +2428,7 @@ internal sealed partial class MainForm : Form
 
     private void UpdateBlankDetection(Bitmap frame, long received)
     {
+        DrainBlankAudio();
         var now = DateTime.Now;
         if (now - _lastBlankSample < BlankSampleInterval)
         {
@@ -2431,116 +2436,217 @@ internal sealed partial class MainForm : Form
         }
 
         _lastBlankSample = now;
-        ResetBlankTimerAfterAudioActivity();
         if (!BlankScreenDetection.HasContinuousFrames(_lastClassifiedFrameTicks, received, FreshRecordingPreviewFrameMaximumAge))
         {
             _previousBlankFrame = null;
-            _blankStartedTicks = 0;
+            _calibrationFrames.Clear();
+            _calibrationAudio.Clear();
+            if (_blankTimer.IsActive) WriteBlankDiagnostics("timer reset: video frame gap");
+            _blankTimer.Reset();
         }
         BlankFrameFeatures features = BlankScreenDetection.Analyze(frame, _previousBlankFrame);
         _previousBlankFrame = features;
         _lastClassifiedFrameTicks = received;
         CollectCalibrationFrame(features);
-        var profile = _blankProfileCombo.SelectedItem as BlankScreenProfile;
-        _blankClassification = BlankScreenDetection.Classify(features, IsCurrentBlankProfile(profile) ? profile : null);
+        BlankFrameAssessment assessment = BlankScreenDetection.Assess(
+            features, GetSelectedBlankProfiles(), _blankTimer.LastProfileId);
+        _blankClassification = assessment.Classification;
+        _classifiedBlankProfile = assessment.ProfileId;
         if (_blankClassification == BlankClassification.Content)
         {
             _contentDetected = true;
         }
 
-        if (_blankClassification == BlankClassification.BlankCandidate &&
-            _contentDetected && HasFreshBlankEvidence())
-        {
-            if (_blankStartedTicks == 0)
-            {
-                _blankStartedTicks = Stopwatch.GetTimestamp();
-            }
-        }
-        else
-        {
-            _blankStartedTicks = 0;
-        }
+        string? blocked = BlankMonitoringBlockReason(assessment.ProfileId, false);
+        bool wasActive = _blankTimer.IsActive;
+        _blankTimer.Update(assessment, _contentDetected, blocked is null, 0, received);
+        if (wasActive && !_blankTimer.IsActive)
+            WriteBlankDiagnostics("timer reset: " + (blocked ?? assessment.Classification.ToString()));
 
         _lastBlankMeanLuminance = (features.Red + features.Green + features.Blue) / 3;
         _lastBlankStandardDeviation = features.ColorVariation;
-        _lastBlankClassification = _blankClassification == BlankClassification.Unknown
+        _lastBlankClassification = _blankClassification is BlankClassification.Unknown or BlankClassification.ProfileTransition
             ? null
             : _blankClassification == BlankClassification.BlankCandidate;
         _lastBlankFrameSize = frame.Size;
-        WriteBlankDiagnostics(_blankClassification.ToString());
+        WriteBlankDiagnostics(blocked is null ? _blankClassification.ToString() : "blocked: " + blocked);
         UpdateAutoStopStatus();
     }
 
     private bool HasFreshBlankEvidence()
     {
-        return BlankScreenDetection.HasFreshEvidence(
-            _stopAfterBlankEnabled.Checked && _calibrationName is null && !_calibrationConfirming,
-            IsCurrentBlankProfile(_blankProfileCombo.SelectedItem as BlankScreenProfile),
-            _blankClassification, _lastClassifiedFrameTicks,
-            _recordingService.LatestAudioMeasurement, FreshRecordingPreviewFrameMaximumAge);
+        return BlankMonitoringBlockReason(_classifiedBlankProfile, true) is null;
     }
 
-    private void ResetBlankTimerAfterAudioActivity()
+    private string? BlankMonitoringBlockReason(Guid? profileId, bool requireStable)
     {
-        if (BlankScreenDetection.HadAudioActivity(_blankStartedTicks, _recordingService.LastRecordingAudioActivityTicks))
+        var profile = GetSelectedBlankProfiles().FirstOrDefault(item => item.Id == profileId);
+        string? reason = BlankScreenDetection.BlockReason(_stopAfterBlankEnabled.Checked,
+            _calibrationName is not null || _calibrationConfirming, profile,
+            _audioDeviceCombo.SelectedItem as AudioSourceInfo, _blankClassification, _lastClassifiedFrameTicks,
+            _recordingService.LatestAudioMeasurement, FreshRecordingPreviewFrameMaximumAge, requireStable);
+        if (reason is not null) return reason;
+        if (!_contentDetected) return "content has not been detected";
+        if (_blankClassification == BlankClassification.ProfileTransition && !_blankTimer.IsActive)
+            return "waiting for a stable blank screen";
+        return null;
+    }
+
+    private void DrainBlankAudio()
+    {
+        bool overflow = _recordingService.TakeBlankAudioOverflow();
+        while (_recordingService.TryReadBlankAudio(out BlankAudioEvent? item))
         {
-            _blankStartedTicks = 0;
+            AudioMeasurement? audio = item?.Measurement;
+            bool valid = audio is not null && audio.SegmentGeneration == _recordingService.SegmentGeneration &&
+                         audio.IsFresh(FreshRecordingPreviewFrameMaximumAge);
+            if (_calibrationName is not null)
+            {
+                if (!valid || audio!.HasMeaningfulActivity)
+                {
+                    _calibrationFrames.Clear();
+                    _calibrationAudio.Clear();
+                }
+                else if (_calibrationAudio.Count == 0 || _calibrationAudio[^1].Timestamp != audio!.Timestamp)
+                {
+                    if (_calibrationAudio.Count > 0 &&
+                        (audio!.Timestamp <= _calibrationAudio[^1].Timestamp ||
+                         Stopwatch.GetElapsedTime(_calibrationAudio[^1].Timestamp, audio.Timestamp) > FreshRecordingPreviewFrameMaximumAge))
+                    {
+                        _calibrationFrames.Clear();
+                        _calibrationAudio.Clear();
+                    }
+                    _calibrationAudio.Add(audio!);
+                    if (_calibrationAudio.Count > 10) _calibrationAudio.RemoveAt(0);
+                }
+            }
+            if (!_blankTimer.IsActive) continue;
+            BlankScreenProfile? profile = GetSelectedBlankProfiles()
+                .FirstOrDefault(candidate => candidate.Id == _blankTimer.AudioProfileId);
+            string? reason = _blankTimer.ObserveAudio(audio, profile,
+                _audioDeviceCombo.SelectedItem as AudioSourceInfo, _recordingService.SegmentGeneration,
+                FreshRecordingPreviewFrameMaximumAge);
+            if (reason is not null) WriteBlankDiagnostics("timer reset: " + reason);
+        }
+        if (_recordingService.TakeBlankAudioOverflow() || overflow)
+        {
+            _blankTimer.Reset();
+            _calibrationFrames.Clear();
+            _calibrationAudio.Clear();
+            WriteBlankDiagnostics("timer reset: audio monitoring queue overflow");
         }
     }
 
     private void ResetBlankEvidence()
     {
-        _blankStartedTicks = 0;
+        if (_blankTimer.IsActive) WriteBlankDiagnostics("timer reset: settings or session changed");
+        _blankTimer.Reset();
         _lastClassifiedFrameTicks = 0;
         _blankClassification = BlankClassification.Unknown;
+        _classifiedBlankProfile = null;
         _previousBlankFrame = null;
     }
 
-    private bool IsCurrentBlankProfile(BlankScreenProfile? profile) =>
-        profile is not null && profile.Version == 1 &&
-        _videoDeviceCombo.SelectedItem is CaptureDeviceInfo device &&
-        string.Equals(profile.VideoDevice, device.DevicePath, StringComparison.OrdinalIgnoreCase) &&
-        string.Equals(profile.Input, _inputCombo.SelectedItem?.ToString(), StringComparison.Ordinal);
-
-    private void RefreshBlankProfiles(BlankScreenProfile? selected = null)
+    private void RefreshBlankProfiles(BlankEquipmentProfile? selected = null)
     {
-        _blankProfileCombo.Items.Clear();
-        foreach (BlankScreenProfile profile in _blankProfiles.Where(IsCurrentBlankProfile))
+        _stopAfterBlankEnabled.Checked = false;
+        ResetBlankEvidence();
+        _refreshingEquipmentProfiles = true;
+        try
         {
-            _blankProfileCombo.Items.Add(profile);
+            _equipmentProfileCombo.Items.Clear();
+            if (_videoDeviceCombo.SelectedItem is not CaptureDeviceInfo device) return;
+            string input = _inputCombo.SelectedItem?.ToString() ?? string.Empty;
+            foreach (BlankEquipmentProfile equipment in _equipmentProfiles.Where(item =>
+                         BlankEquipmentService.Matches(item, device.DevicePath, input)))
+                _equipmentProfileCombo.Items.Add(equipment);
+            AudioSourceInfo? audio = _audioDeviceCombo.SelectedItem as AudioSourceInfo;
+            Guid? saved = _equipmentSelections.LastOrDefault(item =>
+                BlankEquipmentService.Matches(item, device.DevicePath, input, audio))?.EquipmentId;
+            BlankEquipmentProfile? choice = selected ?? _equipmentProfiles.FirstOrDefault(item => item.Id == saved);
+            if (choice is not null && _equipmentProfileCombo.Items.Contains(choice))
+                _equipmentProfileCombo.SelectedItem = choice;
         }
-        if (selected is not null)
-        {
-            _blankProfileCombo.SelectedItem = selected;
-        }
+        finally { _refreshingEquipmentProfiles = false; }
+    }
+
+    private void RememberEquipmentSelection()
+    {
+        if (_refreshingEquipmentProfiles || _videoDeviceCombo.SelectedItem is not CaptureDeviceInfo device) return;
+        _stopAfterBlankEnabled.Checked = false;
+        ResetBlankEvidence();
+        string input = _inputCombo.SelectedItem?.ToString() ?? string.Empty;
+        AudioSourceInfo? audio = _audioDeviceCombo.SelectedItem as AudioSourceInfo;
+        if (_equipmentProfileCombo.SelectedItem is BlankEquipmentProfile equipment)
+            BlankEquipmentService.RememberSelection(_equipmentSelections, device.DevicePath, input, audio, equipment.Id);
+        else
+            _equipmentSelections.RemoveAll(item => BlankEquipmentService.Matches(item, device.DevicePath, input, audio));
+        PersistWorkflowState();
+    }
+
+    private List<BlankScreenProfile> GetSelectedBlankProfiles()
+    {
+        if (_videoDeviceCombo.SelectedItem is not CaptureDeviceInfo device) return [];
+        AudioSourceInfo? source = _audioDeviceCombo.SelectedItem as AudioSourceInfo;
+        AudioMeasurement? audio = _recordingService.LatestAudioMeasurement;
+        return BlankEquipmentService.ActiveSignatures(_equipmentProfileCombo.SelectedItem as BlankEquipmentProfile,
+            device.DevicePath, _inputCombo.SelectedItem?.ToString() ?? string.Empty, source, audio);
     }
 
     private void BeginBlankCalibration()
     {
+        if (_calibrationName is not null)
+        {
+            _calibrationName = null;
+            _calibrationEquipmentId = null;
+            _equipmentProfileCombo.Enabled = true;
+            _calibrationFrames.Clear();
+            _calibrationAudio.Clear();
+            _learnBlankButton.Text = "Learn Blank Screen";
+            ResetBlankEvidence();
+            return;
+        }
         if (_captureState != CaptureUiState.Recording || _videoDeviceCombo.SelectedItem is not CaptureDeviceInfo)
         {
             MessageBox.Show(this, "During a test recording, display the playback device's standby screen, then select Learn Blank Screen.", "Learn Blank Screen", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
+        if (_audioDeviceCombo.SelectedItem is not AudioSourceInfo { Kind: not AudioSourceKind.None })
+        {
+            MessageBox.Show(this, "Select a recording audio source before learning a blank screen.", "Learn Blank Screen",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (_equipmentProfileCombo.SelectedItem is not BlankEquipmentProfile equipment)
+        {
+            MessageBox.Show(this, "Select an equipment profile first. Use Manage to add one if needed.", "Learn Blank Screen",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         _calibrationConfirming = true;
         ResetBlankEvidence();
-        string name;
+        DialogResult confirmation;
         try
         {
-            name = Microsoft.VisualBasic.Interaction.InputBox(
-                "Enter a playback device and standby screen name. Keep its known standby screen displayed for several seconds.",
-                "Learn Blank Screen");
+            confirmation = MessageBox.Show(this,
+                $"Is '{equipment.Name}' displaying its genuine blank screen with only normal background audio? Keep it displayed while learning.",
+                "Learn Blank Screen", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
         }
         finally
         {
             _calibrationConfirming = false;
         }
-        if (string.IsNullOrWhiteSpace(name) || _captureState != CaptureUiState.Recording)
+        if (confirmation != DialogResult.Yes || _captureState != CaptureUiState.Recording)
         {
             return;
         }
-        _calibrationName = name.Trim();
+        DrainBlankAudio();
+        _calibrationName = equipment.Name;
+        _calibrationEquipmentId = equipment.Id;
+        _equipmentProfileCombo.Enabled = false;
         _calibrationFrames.Clear();
+        _calibrationAudio.Clear();
+        _learnBlankButton.Text = "Cancel Calibration";
         ResetBlankEvidence();
         _engineText.Text = "Learning standby screen; keep it displayed.";
     }
@@ -2551,20 +2657,52 @@ internal sealed partial class MainForm : Form
         {
             return;
         }
+        if (_calibrationAudio.Count > 0 && !_calibrationAudio[^1].IsFresh(FreshRecordingPreviewFrameMaximumAge))
+        {
+            _calibrationFrames.Clear();
+            _calibrationAudio.Clear();
+        }
         if (frame.FrameDifference > 3 || frame.ColorVariation > 18 || frame.EdgeDetail > 18)
         {
             _calibrationFrames.Clear();
+            _calibrationAudio.Clear();
             return;
         }
         _calibrationFrames.Add(frame);
-        if (_calibrationFrames.Count < 10)
+        if (_calibrationFrames.Count > 10) _calibrationFrames.RemoveAt(0);
+        if (_calibrationFrames.Count < 10 || _calibrationAudio.Count < 5)
         {
             return;
         }
-        var device = (CaptureDeviceInfo)_videoDeviceCombo.SelectedItem!;
+        BlankAudioCalibration? audioCalibration = BlankScreenDetection.LearnAudio(
+            _calibrationAudio, _audioDeviceCombo.SelectedItem as AudioSourceInfo);
+        if (audioCalibration is null)
+        {
+            _calibrationFrames.Clear();
+            _calibrationAudio.Clear();
+            _engineText.Text = "Audio too loud or invalid for calibration; waiting for quiet background.";
+            return;
+        }
+        if (_equipmentProfileCombo.SelectedItem is not BlankEquipmentProfile equipment ||
+            equipment.Id != _calibrationEquipmentId ||
+            _videoDeviceCombo.SelectedItem is not CaptureDeviceInfo device ||
+            !BlankEquipmentService.Matches(equipment, device.DevicePath, _inputCombo.SelectedItem?.ToString() ?? string.Empty))
+        {
+            _calibrationName = null;
+            _calibrationEquipmentId = null;
+            _equipmentProfileCombo.Enabled = true;
+            _calibrationFrames.Clear();
+            _calibrationAudio.Clear();
+            _learnBlankButton.Text = "Learn Blank Screen";
+            MessageBox.Show(this, "The equipment selection changed. The blank screen was not saved.", "Learn Blank Screen",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        int number = 1;
+        while (equipment.Signatures.Any(item => string.Equals(item.Name, $"Screen {number}", StringComparison.OrdinalIgnoreCase))) number++;
         var profile = new BlankScreenProfile
         {
-            Name = _calibrationName,
+            Name = $"Screen {number}",
             VideoDevice = device.DevicePath,
             Input = _inputCombo.SelectedItem?.ToString() ?? string.Empty,
             LearnedAt = DateTime.Now,
@@ -2572,15 +2710,20 @@ internal sealed partial class MainForm : Form
             Green = _calibrationFrames.Average(item => item.Green),
             Blue = _calibrationFrames.Average(item => item.Blue),
             ColorVariation = _calibrationFrames.Max(item => item.ColorVariation),
-            EdgeDetail = _calibrationFrames.Max(item => item.EdgeDetail)
+            EdgeDetail = _calibrationFrames.Max(item => item.EdgeDetail),
+            AudioCalibration = audioCalibration
         };
         _calibrationName = null;
+        _calibrationEquipmentId = null;
+        _equipmentProfileCombo.Enabled = true;
         _calibrationFrames.Clear();
+        _calibrationAudio.Clear();
+        _learnBlankButton.Text = "Learn Blank Screen";
         _calibrationConfirming = true;
         DialogResult confirmation;
         try
         {
-            confirmation = MessageBox.Show(this, $"Save standby profile '{profile.Name}'? Only use it with this playback device and input.", "Confirm Blank Profile", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            confirmation = MessageBox.Show(this, $"Save this blank screen for '{equipment.Name}'? Use it only with this playback device, input and audio source.", "Confirm Blank Screen", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
         }
         finally
         {
@@ -2588,11 +2731,11 @@ internal sealed partial class MainForm : Form
         }
         if (confirmation == DialogResult.Yes)
         {
-            _blankProfiles.Add(profile);
-            RefreshBlankProfiles(profile);
+            equipment.Signatures.Add(profile);
+            RefreshBlankProfiles(equipment);
             if (!PersistWorkflowState())
             {
-                _blankProfiles.Remove(profile);
+                equipment.Signatures.Remove(profile);
                 RefreshBlankProfiles();
             }
         }
@@ -2615,6 +2758,12 @@ internal sealed partial class MainForm : Form
             return;
         }
 
+        if (_blankTimer.IsTransitioning)
+        {
+            _engineText.Text = "Blank monitor: screen changing; countdown paused";
+            return;
+        }
+
         if (!_lastBlankClassification.HasValue ||
             !_lastBlankMeanLuminance.HasValue ||
             !_lastBlankStandardDeviation.HasValue)
@@ -2624,20 +2773,22 @@ internal sealed partial class MainForm : Form
             return;
         }
 
-        if (_lastBlankClassification.Value && _blankStartedTicks != 0)
+        string? blocked = BlankMonitoringBlockReason(_classifiedBlankProfile, true);
+        if (_lastBlankClassification.Value && blocked is not null)
+        {
+            _engineText.Text = $"Blank monitor: BLANK | blocked: {blocked}";
+            return;
+        }
+
+        if (_lastBlankClassification.Value && _blankTimer.IsActive)
         {
             _engineText.Text =
-                $"Blank monitor: BLANK {FormatDuration(GetBlankElapsed())} / " +
-                $"{FormatDuration(TimeSpan.FromMinutes(GetBlankStopAfterMinutes()))} | " +
-                $"RGB variation {_lastBlankStandardDeviation.Value:0.0}";
+                $"Blank stop in {FormatDuration(TimeSpan.FromTicks(Math.Max(0, (TimeSpan.FromMinutes(GetBlankStopAfterMinutes()) - GetBlankElapsed()).Ticks)))}";
             return;
         }
 
         _engineText.Text =
-            $"Blank monitor: {(_lastBlankClassification.Value ? "BLANK" : "CONTENT")} | " +
-            $"RGB mean {_lastBlankMeanLuminance.Value:0.0} | " +
-            $"SD {_lastBlankStandardDeviation.Value:0.0} | " +
-            $"Frame age {frameAge.Value.TotalSeconds:0.0}s";
+            $"Blank monitor: {(_lastBlankClassification.Value ? "waiting for blank timer" : "waiting for blank screen")}";
     }
 
     private void WriteBlankDiagnostics(string reason)
@@ -2666,7 +2817,7 @@ internal sealed partial class MainForm : Form
             $"sd={_lastBlankStandardDeviation?.ToString("0.0") ?? "n/a"} | " +
             $"classification={(_lastBlankClassification == true ? "BLANK" : _lastBlankClassification == false ? "CONTENT" : "n/a")} | " +
             $"contentDetected={_contentDetected} | " +
-            $"blankRunning={_blankStartedTicks != 0} | " +
+            $"blankRunning={_blankTimer.IsActive} | " +
             $"blankElapsed={GetBlankElapsed():c}";
 
         Debug.WriteLine($"Blank monitor: {entry}");

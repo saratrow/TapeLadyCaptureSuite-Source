@@ -229,9 +229,11 @@ internal sealed partial class MainForm
     private void RestoreWorkflowState()
     {
         AppState state;
+        bool migrated;
         try
         {
             state = AppStateService.Load();
+            migrated = BlankEquipmentService.MigrateLegacy(state);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException)
         {
@@ -250,6 +252,11 @@ internal sealed partial class MainForm
         _historyItems.AddRange(state.History.OrderByDescending(item => item.CapturedAt));
         _blankProfiles.Clear();
         _blankProfiles.AddRange(state.BlankProfiles);
+        _equipmentProfiles.Clear();
+        _equipmentProfiles.AddRange(state.BlankEquipmentProfiles);
+        _equipmentSelections.Clear();
+        _equipmentSelections.AddRange(state.BlankEquipmentSelections);
+        _legacyBlankProfilesMigrated = state.LegacyBlankProfilesMigrated;
 
         if (!string.IsNullOrWhiteSpace(state.SaveFolder))
         {
@@ -265,6 +272,7 @@ internal sealed partial class MainForm
         RefreshHistoryList();
         UpdateReviewVideosButton();
         UpdateDiskSpaceLabel();
+        if (migrated) PersistWorkflowState();
     }
 
     private bool PersistWorkflowState()
@@ -287,7 +295,10 @@ internal sealed partial class MainForm
                 Projects = _projects,
                 Queue = _queueItems,
                 History = _historyItems,
-                BlankProfiles = _blankProfiles
+                BlankProfiles = _blankProfiles,
+                BlankEquipmentProfiles = _equipmentProfiles,
+                BlankEquipmentSelections = _equipmentSelections,
+                LegacyBlankProfilesMigrated = _legacyBlankProfilesMigrated
             });
             _stateSaveErrorShown = false;
             return true;
@@ -671,6 +682,7 @@ internal sealed partial class MainForm
         _reviewTrimForm = new ReviewTrimForm(
             _historyItems,
             _ffmpegPath,
+            SelectedProject?.Id,
             () => _captureState is CaptureUiState.Recording or CaptureUiState.Paused or CaptureUiState.Finalizing,
             () =>
             {
@@ -690,8 +702,30 @@ internal sealed partial class MainForm
             if (e.Error is null && e.Result is not null)
             {
                 CaptureHistoryItem item = e.Request.TrimRequest.HistoryItem;
+                if (e.Result.StagingPath is not null)
+                {
+                    try
+                    {
+                        ReviewPromotionService.QueueTrim(item, e.Result.StagingPath,
+                            e.Request.TrimRequest.OriginalDurationSeconds, e.Result.FinalDurationSeconds,
+                            e.Request.TrimRequest.Start.TotalSeconds, e.Request.TrimRequest.End.TotalSeconds,
+                            e.Request.TrimRequest.Method, PersistWorkflowState);
+                    }
+                    catch (Exception ex)
+                    {
+                        e = new QueuedTrimCompletedEventArgs(e.Request, null, ex);
+                        if (_reviewTrimForm is not { IsDisposed: false })
+                            MessageBox.Show(this, ex.Message, "Unable to Complete Trim",
+                                MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                    RefreshHistoryList();
+                    _reviewTrimForm?.CompleteQueuedTrim(e);
+                    return;
+                }
                 item.ReviewStatus = CaptureReviewStatus.CompleteTrimmed;
-                item.OriginalBackupPath = e.Result.BackupPath;
+                item.ReviewDisposition = null;
+                if (item.FinishedOutputPath is null || item.OriginalBackupPath is null)
+                    item.OriginalBackupPath = e.Result.BackupPath;
                 item.OriginalDurationSeconds = e.Request.TrimRequest.OriginalDurationSeconds;
                 item.FinalDurationSeconds = e.Result.FinalDurationSeconds;
                 item.TrimStartSeconds = e.Request.TrimRequest.Start.TotalSeconds;
@@ -700,7 +734,12 @@ internal sealed partial class MainForm
                 item.ReviewedAt = DateTime.Now;
                 item.FileSizeBytes = File.Exists(item.OutputPath) ? new FileInfo(item.OutputPath).Length : 0;
                 item.Quality = new RecordingQualityResult { AudioExpected = item.Quality?.AudioExpected ?? true };
-                PersistWorkflowState();
+                if (!PersistWorkflowState())
+                {
+                    e = new QueuedTrimCompletedEventArgs(e.Request, null,
+                        new IOException("The trim was applied, but its review record could not be saved. " +
+                            "The original remains in the Originals folder; resolve the save error before continuing."));
+                }
                 RefreshHistoryList();
             }
 
@@ -724,13 +763,16 @@ internal sealed partial class MainForm
     private void DiscardSelectedCapture()
     {
         var item = SelectedHistoryItem();
-        if (item is null || item.ReviewStatus == CaptureReviewStatus.Discarded)
+        if (item is null || item.ReviewStatus == CaptureReviewStatus.Discarded ||
+            item.PendingReviewPromotion is not null)
         {
             return;
         }
 
+        bool isOriginal = item.FinishedOutputPath is not null && CaptureFileLayout.IsInsideOriginals(item.OutputPath);
         var prompt = $"Discard this capture?\n\n{item.Customer} - {item.ProjectName}\n{item.TapeLabel}\n\n" +
-            "The finished MP4 will be permanently deleted. Any Originals file will remain untouched.";
+            (isOriginal ? "The original recording will remain untouched." :
+                "The finished MP4 will be permanently deleted. Any Originals file will remain untouched.");
         if (MessageBox.Show(
                 this,
                 prompt,
@@ -744,12 +786,12 @@ internal sealed partial class MainForm
 
         try
         {
-            if (File.Exists(item.OutputPath))
+            if (!isOriginal && File.Exists(item.OutputPath))
             {
                 File.Delete(item.OutputPath);
             }
 
-            item.FileSizeBytes = 0;
+            if (!isOriginal) item.FileSizeBytes = 0;
             item.ReviewStatus = CaptureReviewStatus.Discarded;
             item.DiscardedAt = DateTime.Now;
             PersistWorkflowState();
@@ -820,6 +862,13 @@ internal sealed partial class MainForm
             return;
         }
 
+        if (item.PendingReviewPromotion is not null)
+        {
+            MessageBox.Show(this, "Wait for the pending review output to finish before changing details.",
+                "Edit Details", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
         using var details = new RecordingDetailsForm(_customers, _projects, item);
         if (details.ShowDialog(this) != DialogResult.OK || details.Customer is null || details.Project is null)
         {
@@ -836,9 +885,14 @@ internal sealed partial class MainForm
             MessageBox.Show(this, ex.Message, "Invalid Tape Title", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
+        string finishedTarget = targetPath;
+        bool originalsFirstPending = item.FinishedOutputPath is not null &&
+            string.Equals(Path.GetFullPath(item.OutputPath),
+                Path.GetFullPath(CaptureFileLayout.OriginalPath(item.FinishedOutputPath)), StringComparison.OrdinalIgnoreCase);
+        if (originalsFirstPending) targetPath = CaptureFileLayout.OriginalPath(finishedTarget);
         if (!string.Equals(item.OutputPath, targetPath, StringComparison.OrdinalIgnoreCase))
         {
-            if (File.Exists(targetPath))
+            if (File.Exists(targetPath) || (originalsFirstPending && File.Exists(finishedTarget)))
             {
                 MessageBox.Show(this, "A recording already exists at the corrected customer, project, and title. Details were not changed.", "Edit Details", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
@@ -867,6 +921,7 @@ internal sealed partial class MainForm
                 return;
             }
         }
+        if (item.FinishedOutputPath is not null) item.FinishedOutputPath = finishedTarget;
 
         item.CustomerId = details.Customer.Id;
         item.ProjectId = details.Project.Id;

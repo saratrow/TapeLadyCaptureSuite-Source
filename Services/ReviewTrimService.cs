@@ -12,7 +12,8 @@ internal sealed record TrimRequest(
 
 internal sealed record TrimResult(
     string BackupPath,
-    double FinalDurationSeconds);
+    double FinalDurationSeconds,
+    string? StagingPath = null);
 
 internal sealed class ReviewTrimService
 {
@@ -32,16 +33,33 @@ internal sealed class ReviewTrimService
             throw new InvalidOperationException("Trim Start must be before Trim End.");
         }
 
-        string folder = Path.GetDirectoryName(sourcePath)
+        bool originalsFirst = !string.IsNullOrWhiteSpace(request.HistoryItem.FinishedOutputPath) &&
+            string.Equals(Path.GetFullPath(sourcePath),
+                Path.GetFullPath(CaptureFileLayout.OriginalPath(request.HistoryItem.FinishedOutputPath)),
+                StringComparison.OrdinalIgnoreCase);
+        string folder = Path.GetDirectoryName(originalsFirst ? request.HistoryItem.FinishedOutputPath! : sourcePath)
             ?? throw new InvalidOperationException("The recording folder is invalid.");
         string extension = Path.GetExtension(sourcePath);
-        string temporaryPath = Path.Combine(folder, $".{Path.GetFileNameWithoutExtension(sourcePath)}.trim-{Guid.NewGuid():N}{extension}");
+        string temporaryPath = originalsFirst
+            ? Path.Combine(folder, $".tlcs-review-{Guid.NewGuid():N}{extension}")
+            : Path.Combine(folder, $".{Path.GetFileNameWithoutExtension(sourcePath)}.trim-{Guid.NewGuid():N}{extension}");
         string? backupPath = null;
+        var sourceInfo = new FileInfo(sourcePath);
+        long sourceLength = sourceInfo.Length;
+        DateTime sourceModified = sourceInfo.LastWriteTimeUtc;
 
         try
         {
+            Directory.CreateDirectory(folder);
+            if (originalsFirst && File.Exists(request.HistoryItem.FinishedOutputPath))
+                throw new IOException("A finished recording already exists at the destination; no file was overwritten.");
             await RunFfmpegAsync(ffmpegPath, sourcePath, temporaryPath, request, cancellationToken);
             VerifyOutput(temporaryPath);
+            sourceInfo.Refresh();
+            if (!sourceInfo.Exists || sourceInfo.Length != sourceLength || sourceInfo.LastWriteTimeUtc != sourceModified)
+                throw new IOException("The original changed during trimming; no output was promoted.");
+            if (originalsFirst)
+                return new TrimResult(sourcePath, Math.Max(0, (request.End - request.Start).TotalSeconds), temporaryPath);
 
             string originalsFolder = Path.Combine(folder, "Originals");
             Directory.CreateDirectory(originalsFolder);

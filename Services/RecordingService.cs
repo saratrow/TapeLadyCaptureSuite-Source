@@ -9,6 +9,7 @@ using TapeLadyCaptureSuite.Models;
 namespace TapeLadyCaptureSuite.Services;
 
 internal sealed record RecordingPreviewFrame(Bitmap Image, long SegmentGeneration, long Timestamp);
+internal sealed record BlankAudioEvent(AudioMeasurement? Measurement);
 
 internal sealed class RecordingService : IDisposable
 {
@@ -37,9 +38,21 @@ internal sealed class RecordingService : IDisposable
     private long _invalidPreviewFrameCount;
     private long _lastPreviewFrameUtcTicks;
     private AudioMeasurement? _audioMeasurement;
+    private readonly Channel<BlankAudioEvent> _blankAudioEvents = Channel.CreateBounded<BlankAudioEvent>(
+        new BoundedChannelOptions(32) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true, SingleWriter = true });
+    private int _blankAudioOverflow;
     private long _segmentGeneration;
     private long _segmentStartedTicks;
     private long _audioMediaOriginTicks;
+    private long _audioClockValidPackets;
+    private long _audioClockInvalidPackets;
+    private long _audioClockOriginRejected;
+    private long _audioClockMalformed;
+    private long _audioClockDelayed;
+    private long _audioClockMismatch;
+    private long _audioClockAhead;
+    private long _audioClockUnavailable;
+    private string? _lastClockRejection;
     private long _lastRecordingAudioActivityTicks;
     private bool _disposed;
 
@@ -59,7 +72,23 @@ internal sealed class RecordingService : IDisposable
         }
     }
     public long SegmentGeneration => Interlocked.Read(ref _segmentGeneration);
+    internal (long Valid, long Invalid, long OriginRejected, long Origin) AudioClockDiagnostics =>
+        (Interlocked.Read(ref _audioClockValidPackets), Interlocked.Read(ref _audioClockInvalidPackets),
+            Interlocked.Read(ref _audioClockOriginRejected), Interlocked.Read(ref _audioMediaOriginTicks));
+    internal (long Malformed, long Delayed, long Mismatch, long Ahead, long Unavailable) AudioClockFailures =>
+        (Interlocked.Read(ref _audioClockMalformed), Interlocked.Read(ref _audioClockDelayed),
+            Interlocked.Read(ref _audioClockMismatch), Interlocked.Read(ref _audioClockAhead),
+            Interlocked.Read(ref _audioClockUnavailable));
+    internal string? AudioClockLastRejection => Volatile.Read(ref _lastClockRejection);
     public long LastRecordingAudioActivityTicks => Interlocked.Read(ref _lastRecordingAudioActivityTicks);
+    public bool TryReadBlankAudio(out BlankAudioEvent? item) => _blankAudioEvents.Reader.TryRead(out item);
+    public bool TakeBlankAudioOverflow() => Interlocked.Exchange(ref _blankAudioOverflow, 0) != 0;
+
+    private void PublishBlankAudio(AudioMeasurement? measurement)
+    {
+        if (!_blankAudioEvents.Writer.TryWrite(new BlankAudioEvent(measurement)))
+            Interlocked.Exchange(ref _blankAudioOverflow, 1);
+    }
     public DateTime? LastPreviewFrameUtc
     {
         get
@@ -114,6 +143,8 @@ internal sealed class RecordingService : IDisposable
         Interlocked.Exchange(ref _invalidPreviewFrameCount, 0);
         Interlocked.Exchange(ref _lastPreviewFrameUtcTicks, 0);
         Volatile.Write(ref _audioMeasurement, null);
+        while (_blankAudioEvents.Reader.TryRead(out _)) { }
+        Interlocked.Exchange(ref _blankAudioOverflow, 0);
         FramesCaptured = 0;
         DroppedFrames = 0;
         IsPaused = false;
@@ -251,6 +282,15 @@ internal sealed class RecordingService : IDisposable
         Volatile.Write(ref _audioMeasurement, null);
         Interlocked.Increment(ref _segmentGeneration);
         Interlocked.Exchange(ref _audioMediaOriginTicks, 0);
+        Interlocked.Exchange(ref _audioClockValidPackets, 0);
+        Interlocked.Exchange(ref _audioClockInvalidPackets, 0);
+        Interlocked.Exchange(ref _audioClockOriginRejected, 0);
+        Interlocked.Exchange(ref _audioClockMalformed, 0);
+        Interlocked.Exchange(ref _audioClockDelayed, 0);
+        Interlocked.Exchange(ref _audioClockMismatch, 0);
+        Interlocked.Exchange(ref _audioClockAhead, 0);
+        Interlocked.Exchange(ref _audioClockUnavailable, 0);
+        Volatile.Write(ref _lastClockRejection, null);
         Interlocked.Exchange(ref _lastRecordingAudioActivityTicks, 0);
         if (string.IsNullOrWhiteSpace(_ffmpegPath) ||
             string.IsNullOrWhiteSpace(_videoDevice) ||
@@ -416,7 +456,7 @@ internal sealed class RecordingService : IDisposable
         arguments.Add("-hide_banner");
         arguments.Add("-nostats");
         arguments.Add("-loglevel");
-        arguments.Add("info");
+        arguments.Add("datetime+verbose");
         arguments.Add("-y");
         arguments.Add("-thread_queue_size");
         arguments.Add("1024");
@@ -663,14 +703,7 @@ internal sealed class RecordingService : IDisposable
         {
             try
             {
-                if (File.Exists(outputPath))
-                {
-                    File.Replace(stagingPath, outputPath, destinationBackupFileName: null);
-                }
-                else
-                {
-                    File.Move(stagingPath, outputPath);
-                }
+                File.Move(stagingPath, outputPath, overwrite: false);
             }
             catch (Exception ex)
             {
@@ -842,6 +875,20 @@ internal sealed class RecordingService : IDisposable
     {
         var audioParser = new AudioStatisticsParser();
         bool expectingInputTiming = false;
+        bool audioWindowStarted = false;
+        bool audioWindowComplete = false;
+        string? inputTiming = null;
+        int validClockSamples = 0;
+        DirectShowSystemClock? systemClock = null;
+        try
+        {
+            systemClock = new DirectShowSystemClock();
+        }
+        catch (Exception ex)
+        {
+            RememberErrorLine($"DirectShow audio clock unavailable: {ex.Message}");
+        }
+        using (systemClock)
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -852,25 +899,86 @@ internal sealed class RecordingService : IDisposable
                     break;
                 }
 
-                if (line.StartsWith("Input #0, dshow,", StringComparison.Ordinal))
+                if (line.Contains("passing through packet of type ", StringComparison.Ordinal))
+                {
+                    DirectShowClockFailure failure = DirectShowClockFailure.ClockUnavailable;
+                    long sampleTicks = 0, referenceTime = 0;
+                    try
+                    {
+                        if (systemClock is not null && systemClock.TrySample(out sampleTicks, out referenceTime))
+                            failure = DirectShowAudioClock.ValidatePacket(line, referenceTime, DateTime.Now);
+                    }
+                    catch (System.Runtime.InteropServices.COMException ex)
+                    {
+                        RememberErrorLine($"DirectShow audio clock sample failed: {ex.Message}");
+                    }
+                    if (failure == DirectShowClockFailure.None)
+                    {
+                        Interlocked.Increment(ref _audioClockValidPackets);
+                        validClockSamples = Math.Min(10, validClockSamples + 1);
+                        if (validClockSamples >= 10 && inputTiming is not null &&
+                            Interlocked.Read(ref _audioMediaOriginTicks) == 0 && generation == SegmentGeneration)
+                        {
+                            if (DirectShowAudioClock.TryGetReferenceOrigin(inputTiming,
+                                Interlocked.Read(ref _segmentStartedTicks), Stopwatch.GetTimestamp(),
+                                sampleTicks, referenceTime, out long origin))
+                                Interlocked.Exchange(ref _audioMediaOriginTicks, origin);
+                            else
+                                Interlocked.Increment(ref _audioClockOriginRejected);
+                        }
+                    }
+                    else
+                    {
+                        if (failure == DirectShowClockFailure.GraphMismatch)
+                            Volatile.Write(ref _lastClockRejection, $"reference={referenceTime} {line}");
+                        switch (failure)
+                        {
+                            case DirectShowClockFailure.Malformed: Interlocked.Increment(ref _audioClockMalformed); break;
+                            case DirectShowClockFailure.DelayedLog: Interlocked.Increment(ref _audioClockDelayed); break;
+                            case DirectShowClockFailure.GraphMismatch: Interlocked.Increment(ref _audioClockMismatch); break;
+                            case DirectShowClockFailure.DeviceTimestampAhead: Interlocked.Increment(ref _audioClockAhead); break;
+                            default: Interlocked.Increment(ref _audioClockUnavailable); break;
+                        }
+                        Interlocked.Increment(ref _audioClockInvalidPackets);
+                        validClockSamples = 0;
+                        if (generation == SegmentGeneration &&
+                            Interlocked.Exchange(ref _audioMediaOriginTicks, 0) != 0)
+                        {
+                            Volatile.Write(ref _audioMeasurement, null);
+                            PublishBlankAudio(null);
+                        }
+                    }
+                }
+                else if (line.Contains("Input #0, dshow,", StringComparison.Ordinal))
                 {
                     expectingInputTiming = true;
                     RememberErrorLine(line);
                 }
-                else if (expectingInputTiming && line.TrimStart().StartsWith("Duration:", StringComparison.Ordinal))
+                else if (expectingInputTiming && line.Contains("Duration:", StringComparison.Ordinal))
                 {
                     expectingInputTiming = false;
-                    if (generation == SegmentGeneration &&
-                        DirectShowAudioClock.TryGetOrigin(line, Interlocked.Read(ref _segmentStartedTicks),
-                            Stopwatch.GetTimestamp(), out long origin))
-                    {
-                        Interlocked.Exchange(ref _audioMediaOriginTicks, origin);
-                    }
+                    inputTiming = line;
                     RememberErrorLine(line);
                 }
                 else if (line.Contains("Parsed_ametadata_", StringComparison.Ordinal))
                 {
+                    if (line.Contains("] frame:", StringComparison.Ordinal))
+                    {
+                        if (audioWindowStarted && !audioWindowComplete && generation == SegmentGeneration)
+                        {
+                            Volatile.Write(ref _audioMeasurement, null);
+                            PublishBlankAudio(null);
+                        }
+                        audioWindowStarted = true;
+                        audioWindowComplete = false;
+                    }
                     AudioMeasurement? measurement = audioParser.Parse(line);
+                    if (audioParser.InvalidWindow && !audioWindowComplete && generation == SegmentGeneration)
+                    {
+                        Volatile.Write(ref _audioMeasurement, null);
+                        PublishBlankAudio(null);
+                        audioWindowComplete = true;
+                    }
                     if (measurement is not null && !measurement.IsDigitalSilence && generation == SegmentGeneration)
                     {
                         RememberRecordingAudioActivity(measurement.Timestamp);
@@ -882,7 +990,17 @@ internal sealed class RecordingService : IDisposable
                     }
                     if (measurement is not null && generation == SegmentGeneration)
                     {
-                        Volatile.Write(ref _audioMeasurement, measurement with { SegmentGeneration = generation });
+                        measurement = measurement with { SegmentGeneration = generation };
+                        Volatile.Write(ref _audioMeasurement, measurement);
+                        PublishBlankAudio(measurement);
+                        audioWindowComplete = true;
+                    }
+                    else if (audioWindowStarted && !audioWindowComplete &&
+                        line.Contains("lavfi.astats.2.RMS_level=", StringComparison.Ordinal) && generation == SegmentGeneration)
+                    {
+                        Volatile.Write(ref _audioMeasurement, null);
+                        PublishBlankAudio(null);
+                        audioWindowComplete = true;
                     }
                 }
                 else

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 using TapeLadyCaptureSuite.Controls;
 using TapeLadyCaptureSuite.Models;
 using TapeLadyCaptureSuite.Services;
@@ -9,13 +10,19 @@ internal sealed class ReviewTrimForm : Form
 {
     private readonly List<CaptureHistoryItem> _historyItems;
     private readonly string _ffmpegPath;
+    private readonly Guid? _projectId;
     private readonly Func<bool> _isCaptureActive;
     private readonly Func<bool> _persist;
     private readonly ReviewTrimService _trimService = new();
     private readonly SplitContainer _reviewSplit = new();
     private readonly ListView _videos = new();
     private readonly ComboBox _filter = new();
-    private readonly Button _cleanOriginalsButton = new();
+    private readonly ToolStripMenuItem _cleanOriginalsButton = new("Clean Originals");
+    private readonly ToolStripMenuItem _showAllProjects = new("Show all projects") { CheckOnClick = true };
+    private readonly ToolStripMenuItem _removeFromReview = new("Remove selected from review list");
+    private readonly ToolStripMenuItem _restoreToReview = new("Restore selected to review list");
+    private readonly ToolStripMenuItem _qualityDetails = new("QC details");
+    private readonly ToolStripMenuItem _qualityIntervals = new("Go to audio issue");
     private readonly WindowsMediaPlayerHost _player = new();
     private readonly PictureBox _scrubFrame = new();
     private readonly Panel _wmpSurface = new();
@@ -39,12 +46,12 @@ internal sealed class ReviewTrimForm : Form
     private readonly ComboBox _trimMethod = new();
     private readonly Button _noTrim = new();
     private readonly Button _skip = new();
-    private readonly Button _blank = new();
-    private readonly Button _tvCommercial = new();
-    private readonly Button _doNotTransfer = new();
-    private readonly Button _verifySilentSource = new();
-    private readonly Button _retryQuality = new();
-    private readonly Button _resolvePendingCapture = new();
+    private readonly ToolStripMenuItem _blank = new("Blank");
+    private readonly ToolStripMenuItem _tvCommercial = new("TV / Commercial");
+    private readonly ToolStripMenuItem _doNotTransfer = new("Do Not Transfer");
+    private readonly ToolStripMenuItem _verifySilentSource = new("Verify Original Is Silent");
+    private readonly ToolStripMenuItem _retryQuality = new("Retry QC");
+    private readonly ToolStripMenuItem _resolvePendingCapture = new("Resolve Capture Recovery");
     private readonly Label _qualityText = new();
     private readonly System.Windows.Forms.Timer _playbackTimer = new();
     private CaptureHistoryItem? _selected;
@@ -66,15 +73,18 @@ internal sealed class ReviewTrimForm : Form
     private bool _videoSortDescending;
     private bool _initialReviewSplitterApplied;
     private bool _busy;
+    private bool _refreshingList;
 
     public ReviewTrimForm(
         List<CaptureHistoryItem> historyItems,
         string ffmpegPath,
+        Guid? projectId,
         Func<bool> isCaptureActive,
         Func<bool> persist)
     {
         _historyItems = historyItems;
         _ffmpegPath = ffmpegPath;
+        _projectId = projectId;
         _isCaptureActive = isCaptureActive;
         _persist = persist;
 
@@ -176,19 +186,37 @@ internal sealed class ReviewTrimForm : Form
         _filter.SelectedIndexChanged += (_, _) => RefreshVideoList();
         header.Controls.Add(_filter, 0, 1);
 
-        ConfigureButton(_cleanOriginalsButton, "Clean Originals");
-        _cleanOriginalsButton.Dock = DockStyle.Fill;
+        var actions = new Button();
+        ConfigureButton(actions, "Actions");
+        actions.Dock = DockStyle.Fill;
+        var menu = new ContextMenuStrip();
+        _showAllProjects.Checked = !_projectId.HasValue;
+        _showAllProjects.CheckedChanged += (_, _) => RefreshVideoList();
+        _removeFromReview.Click += (_, _) => SetSelectedReviewVisibility(true);
+        _restoreToReview.Click += (_, _) => SetSelectedReviewVisibility(false);
         _cleanOriginalsButton.Click += (_, _) => CleanOriginals();
-        header.Controls.Add(_cleanOriginalsButton, 1, 0);
-        header.SetRowSpan(_cleanOriginalsButton, 2);
+        _qualityDetails.Click += (_, _) => ShowQualityDetails();
+        menu.Opening += (_, _) => UpdateActionsMenu();
+        menu.Items.AddRange([_showAllProjects, _removeFromReview, _restoreToReview,
+            new ToolStripSeparator(), _qualityDetails, _qualityIntervals, _verifySilentSource,
+            _retryQuality, _resolvePendingCapture, new ToolStripSeparator(), _blank,
+            _tvCommercial, _doNotTransfer, _cleanOriginalsButton]);
+        actions.Click += (_, _) => menu.Show(actions, new Point(0, actions.Height));
+        header.Controls.Add(actions, 1, 0);
+        header.SetRowSpan(actions, 2);
 
         ConfigureList(_videos);
+        _videos.MultiSelect = true;
         _videos.Columns.Add("Status", 76);
         _videos.Columns.Add("Customer", 64);
         _videos.Columns.Add("Project", 68);
         _videos.Columns.Add("Video Title", 160);
         _videos.ColumnClick += (_, eventArgs) => ChangeVideoSort(eventArgs.Column);
-        _videos.SelectedIndexChanged += (_, _) => OpenSelectedVideo();
+        _videos.SelectedIndexChanged += (_, _) =>
+        {
+            if (!_refreshingList && _videos.SelectedItems.Count == 1) OpenSelectedVideo();
+            if (!_refreshingList) UpdateOperationAvailability();
+        };
         _videos.DoubleClick += (_, _) => OpenSelectedVideo();
         _videos.Resize += (_, _) => ResizeVideoTitleColumn();
 
@@ -342,25 +370,13 @@ internal sealed class ReviewTrimForm : Form
         _saveTrim.Click += async (_, _) => await SaveTrimAsync();
         _noTrim.Click += (_, _) => MarkNoTrimNeeded();
         _skip.Click += (_, _) => SkipForNow();
-        _blank.Text = "Blank";
-        _tvCommercial.Text = "TV / Commercial";
-        _doNotTransfer.Text = "Do Not Transfer";
-        ConfigureButton(_blank, _blank.Text);
-        ConfigureButton(_tvCommercial, _tvCommercial.Text);
-        ConfigureButton(_doNotTransfer, _doNotTransfer.Text);
-        _blank.BackColor = Color.FromArgb(104, 78, 42);
-        _tvCommercial.BackColor = Color.FromArgb(104, 78, 42);
-        _doNotTransfer.BackColor = Color.FromArgb(104, 58, 58);
         _blank.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.Blank);
         _tvCommercial.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.TvCommercial);
         _doNotTransfer.Click += (_, _) => ClassifySelected(CaptureReviewDisposition.DoNotTransfer);
-        ConfigureButton(_verifySilentSource, "Verify Original Is Silent");
-        ConfigureButton(_retryQuality, "Retry QC");
-        ConfigureButton(_resolvePendingCapture, "Resolve Capture Recovery");
         _verifySilentSource.Click += (_, _) => VerifySilentSource();
         _retryQuality.Click += (_, _) => RetryQuality();
         _resolvePendingCapture.Click += (_, _) => ResolvePendingCapture();
-        Button[] operationButtons = [_saveTrim, _noTrim, _skip, _blank, _tvCommercial, _doNotTransfer, _verifySilentSource, _retryQuality, _resolvePendingCapture];
+        Button[] operationButtons = [_saveTrim, _noTrim, _skip];
         foreach (Button button in operationButtons)
         {
             button.AutoSize = true;
@@ -370,12 +386,6 @@ internal sealed class ReviewTrimForm : Form
         operations.Controls.Add(_saveTrim);
         operations.Controls.Add(_noTrim);
         operations.Controls.Add(_skip);
-        operations.Controls.Add(_blank);
-        operations.Controls.Add(_tvCommercial);
-        operations.Controls.Add(_doNotTransfer);
-        operations.Controls.Add(_verifySilentSource);
-        operations.Controls.Add(_retryQuality);
-        operations.Controls.Add(_resolvePendingCapture);
         _qualityText.AutoSize = true;
         _qualityText.ForeColor = Color.Gold;
         _qualityText.MaximumSize = new Size(950, 0);
@@ -412,35 +422,42 @@ internal sealed class ReviewTrimForm : Form
     private void RefreshVideoList()
     {
         CaptureHistoryItem? desired = _selected;
-        _videos.BeginUpdate();
-        _videos.Items.Clear();
-        foreach (CaptureHistoryItem item in FilteredItems())
+        var selectedIds = _videos.SelectedItems.Cast<ListViewItem>()
+            .Select(row => row.Tag).OfType<CaptureHistoryItem>().Select(item => item.Id).ToHashSet();
+        if (selectedIds.Count <= 1)
         {
-            var row = new ListViewItem(StatusText(item)) { Tag = item };
-            row.SubItems.Add(item.Customer);
-            row.SubItems.Add(item.ProjectName);
-            row.SubItems.Add(ResolveVideoTitle(item));
-            if (item.ReviewStatus == CaptureReviewStatus.NeedsReview)
+            selectedIds.Clear();
+            if (desired is not null) selectedIds.Add(desired.Id);
+        }
+        _refreshingList = true;
+        _videos.BeginUpdate();
+        try
+        {
+            _videos.Items.Clear();
+            foreach (CaptureHistoryItem item in FilteredItems())
             {
-                row.ForeColor = Color.FromArgb(245, 190, 105);
-            }
-            _videos.Items.Add(row);
-            if (ReferenceEquals(item, desired))
-            {
-                row.Selected = true;
+                var row = new ListViewItem(StatusText(item)) { Tag = item };
+                row.SubItems.Add(item.Customer);
+                row.SubItems.Add(item.ProjectName);
+                row.SubItems.Add(ResolveVideoTitle(item));
+                if (item.ReviewStatus == CaptureReviewStatus.NeedsReview)
+                    row.ForeColor = Color.FromArgb(245, 190, 105);
+                _videos.Items.Add(row);
+                if (selectedIds.Contains(item.Id)) row.Selected = true;
             }
         }
-        _videos.EndUpdate();
+        finally
+        {
+            _videos.EndUpdate();
+            _refreshingList = false;
+            UpdateOperationAvailability();
+        }
     }
 
     private IEnumerable<CaptureHistoryItem> FilteredItems()
     {
-        IEnumerable<CaptureHistoryItem> filtered = _historyItems.Where(item => _filter.SelectedIndex switch
-            {
-                0 => IsReviewableNeedsReview(item) || RecordingQualityPolicy.IsUnresolved(item),
-                1 => item.ReviewStatus != CaptureReviewStatus.NeedsReview && !RecordingQualityPolicy.IsUnresolved(item),
-                _ => true
-            });
+        IEnumerable<CaptureHistoryItem> filtered = _historyItems.Where(item =>
+            ReviewQueuePolicy.Includes(item, _projectId, _showAllProjects.Checked, _filter.SelectedIndex));
 
         if (_videoSortColumn < 0)
         {
@@ -472,6 +489,75 @@ internal sealed class ReviewTrimForm : Form
         }
 
         RefreshVideoList();
+    }
+
+    private void SetSelectedReviewVisibility(bool hidden)
+    {
+        if (_busy) return;
+        var items = _videos.SelectedItems.Cast<ListViewItem>()
+            .Select(row => row.Tag).OfType<CaptureHistoryItem>().ToArray();
+        if (!ReviewQueuePolicy.SetHidden(items, hidden, _persist))
+        {
+            _status.Text = "Review list changes could not be saved.";
+            return;
+        }
+        bool removedSelected = hidden && _filter.SelectedIndex != 2 &&
+            items.Any(item => item.Id == _selected?.Id);
+        RefreshVideoList();
+        if (removedSelected)
+        {
+            if (_videos.Items.Count > 0)
+            {
+                _videos.Items[0].Selected = true;
+                OpenSelectedVideo();
+            }
+            else
+                ShowNoMoreReviewItems();
+        }
+        _status.Text = hidden
+            ? "Removed from this list. Files and history remain; unresolved QC still blocks delivery. Use All to restore."
+            : "Restored to the review list.";
+    }
+
+    private void UpdateActionsMenu()
+    {
+        bool single = !_busy && _videos.SelectedItems.Count == 1 && _selected is not null;
+        _removeFromReview.Enabled = !_busy && _videos.SelectedItems.Count > 0;
+        _restoreToReview.Enabled = _removeFromReview.Enabled;
+        _blank.Enabled = _tvCommercial.Enabled = _doNotTransfer.Enabled =
+            single && _selected!.ReviewStatus == CaptureReviewStatus.NeedsReview &&
+            _selected.PendingReviewPromotion is null;
+        _cleanOriginalsButton.Enabled = !_busy;
+        _qualityDetails.Enabled = single && _selected!.Quality is not null;
+        _qualityIntervals.DropDownItems.Clear();
+        if (single && _selected!.Quality is { } quality)
+        {
+            foreach (string section in RecordingQualityService.DistinguishChannels(quality.SilentSections))
+            {
+                Match match = Regex.Match(section, @"^(Both|Left|Right):\s*(\d+)s\s*-\s*(\d+)s$");
+                if (!match.Success || !int.TryParse(match.Groups[2].Value, out int start)) continue;
+                var entry = new ToolStripMenuItem(section);
+                entry.Click += (_, _) => Seek(TimeSpan.FromSeconds(start));
+                _qualityIntervals.DropDownItems.Add(entry);
+            }
+        }
+        _qualityIntervals.Enabled = _qualityIntervals.DropDownItems.Count > 0;
+        if (!single)
+        {
+            _verifySilentSource.Enabled = false;
+            _retryQuality.Enabled = false;
+            _resolvePendingCapture.Enabled = false;
+        }
+        else UpdateSelectedLabels();
+    }
+
+    private void ShowQualityDetails()
+    {
+        if (_selected?.Quality is not { } quality) return;
+        string sections = quality.SilentSections.Count == 0 ? "" :
+            "\n\nAudio intervals:\n" + string.Join("\n", quality.SilentSections);
+        MessageBox.Show(this, $"QC: {quality.State}\n{quality.Details}{sections}",
+            "Quality details", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private void OpenSelectedVideo()
@@ -903,12 +989,14 @@ internal sealed class ReviewTrimForm : Form
         {
             var request = CreateTrimRequest(TrimMethod.FastLossless);
             TrimResult result = await _trimService.TrimAsync(_ffmpegPath, request, CancellationToken.None);
-            ApplyTrimCompletion(request, result);
-            AdvanceAfterSuccessfulCompletion(request.HistoryItem);
+            if (ApplyTrimCompletion(request, result))
+                AdvanceAfterSuccessfulCompletion(request.HistoryItem);
+            else
+                AdvanceAfterQueuedReview(request.HistoryItem);
         }
         catch (Exception ex)
         {
-            _status.Text = "Trim failed. The original recording was preserved.";
+            _status.Text = "Trim could not be completed or saved. The original recording was preserved.";
             MessageBox.Show(this, ex.Message, "Unable to Trim Recording", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         finally
@@ -934,7 +1022,8 @@ internal sealed class ReviewTrimForm : Form
 
     private void MarkNoTrimNeeded()
     {
-        if (_selected is null || _busy)
+        if (_selected is null || _busy || _videos.SelectedItems.Count != 1 ||
+            _selected.PendingReviewPromotion is not null)
         {
             return;
         }
@@ -956,17 +1045,51 @@ internal sealed class ReviewTrimForm : Form
             return;
         }
 
+        if (!string.IsNullOrWhiteSpace(_selected.FinishedOutputPath) &&
+            string.Equals(Path.GetFullPath(_selected.OutputPath),
+                Path.GetFullPath(CaptureFileLayout.OriginalPath(_selected.FinishedOutputPath)),
+                StringComparison.OrdinalIgnoreCase))
+        {
+            CaptureHistoryItem item = _selected;
+            try
+            {
+                ReviewPromotionService.QueueCopy(item, _persist);
+                AdvanceAfterQueuedReview(item);
+                _status.Text = _isCaptureActive()
+                    ? "Approved copy queued until recording finishes."
+                    : "Approved copy queued.";
+            }
+            catch (Exception ex)
+            {
+                _status.Text = "The approved copy could not be completed. The original was preserved.";
+                MessageBox.Show(this, ex.Message, "Unable to Approve Recording", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            return;
+        }
+
+        CaptureReviewStatus oldStatus = _selected.ReviewStatus;
+        CaptureReviewDisposition? oldDisposition = _selected.ReviewDisposition;
+        DateTime? oldReviewedAt = _selected.ReviewedAt;
+        TrimMethod? oldMethod = _selected.TrimMethod;
         _selected.ReviewStatus = CaptureReviewStatus.CompleteNoTrimNeeded;
         _selected.ReviewDisposition = null;
         _selected.ReviewedAt = DateTime.Now;
         _selected.TrimMethod = null;
-        _persist();
+        if (!_persist())
+        {
+            _selected.ReviewStatus = oldStatus;
+            _selected.ReviewDisposition = oldDisposition;
+            _selected.ReviewedAt = oldReviewedAt;
+            _selected.TrimMethod = oldMethod;
+            _status.Text = "Review status could not be saved.";
+            return;
+        }
         AdvanceAfterSuccessfulCompletion(_selected);
     }
 
     private void ClassifySelected(CaptureReviewDisposition disposition)
     {
-        if (_selected is null || _busy ||
+        if (_selected is null || _busy || _selected.PendingReviewPromotion is not null ||
             _selected.ReviewStatus != CaptureReviewStatus.NeedsReview)
         {
             return;
@@ -981,7 +1104,7 @@ internal sealed class ReviewTrimForm : Form
         if (MessageBox.Show(
                 this,
                 $"Classify this recording as {dispositionText}?\n\n" +
-                "The video file will be preserved and will not be deleted.",
+                "The video file will be preserved and will not be deleted. Unresolved QC still blocks delivery.",
                 dispositionText,
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning,
@@ -990,12 +1113,29 @@ internal sealed class ReviewTrimForm : Form
             return;
         }
 
+        CaptureReviewStatus oldStatus = _selected.ReviewStatus;
+        CaptureReviewDisposition? oldDisposition = _selected.ReviewDisposition;
+        DateTime? oldReviewedAt = _selected.ReviewedAt;
+        DateTime? oldDiscardedAt = _selected.DiscardedAt;
+        TrimMethod? oldMethod = _selected.TrimMethod;
+        bool oldHidden = _selected.HiddenFromReview;
         _selected.ReviewStatus = CaptureReviewStatus.Discarded;
         _selected.ReviewDisposition = disposition;
         _selected.ReviewedAt = DateTime.Now;
         _selected.DiscardedAt = DateTime.Now;
         _selected.TrimMethod = null;
-        _persist();
+        _selected.HiddenFromReview = true;
+        if (!_persist())
+        {
+            _selected.ReviewStatus = oldStatus;
+            _selected.ReviewDisposition = oldDisposition;
+            _selected.ReviewedAt = oldReviewedAt;
+            _selected.DiscardedAt = oldDiscardedAt;
+            _selected.TrimMethod = oldMethod;
+            _selected.HiddenFromReview = oldHidden;
+            _status.Text = "Review status could not be saved.";
+            return;
+        }
         AdvanceAfterSuccessfulCompletion(_selected);
     }
 
@@ -1027,7 +1167,8 @@ internal sealed class ReviewTrimForm : Form
 
     private bool CanTrim()
     {
-        if (_selected is null || _busy || _duration <= TimeSpan.Zero)
+        if (_selected is null || _busy || _videos.SelectedItems.Count != 1 ||
+            _selected.PendingReviewPromotion is not null || _duration <= TimeSpan.Zero)
         {
             return false;
         }
@@ -1063,7 +1204,10 @@ internal sealed class ReviewTrimForm : Form
         {
             if (_selected?.Id == result.Request.TrimRequest.HistoryItem.Id)
             {
-                AdvanceAfterSuccessfulCompletion(result.Request.TrimRequest.HistoryItem);
+                if (result.Result.StagingPath is not null)
+                    AdvanceAfterQueuedReview(result.Request.TrimRequest.HistoryItem);
+                else
+                    AdvanceAfterSuccessfulCompletion(result.Request.TrimRequest.HistoryItem);
             }
             else
             {
@@ -1073,12 +1217,20 @@ internal sealed class ReviewTrimForm : Form
         SetBusy(false, null);
     }
 
-    private void ApplyTrimCompletion(TrimRequest request, TrimResult result)
+    private bool ApplyTrimCompletion(TrimRequest request, TrimResult result)
     {
         CaptureHistoryItem item = request.HistoryItem;
+        if (result.StagingPath is not null)
+        {
+            ReviewPromotionService.QueueTrim(item, result.StagingPath, request.OriginalDurationSeconds,
+                result.FinalDurationSeconds, request.Start.TotalSeconds, request.End.TotalSeconds, request.Method, _persist);
+            RefreshVideoList();
+            return false;
+        }
         item.ReviewStatus = CaptureReviewStatus.CompleteTrimmed;
         item.ReviewDisposition = null;
-        item.OriginalBackupPath = result.BackupPath;
+        if (item.FinishedOutputPath is null || item.OriginalBackupPath is null)
+            item.OriginalBackupPath = result.BackupPath;
         item.OriginalDurationSeconds = request.OriginalDurationSeconds;
         item.FinalDurationSeconds = result.FinalDurationSeconds;
         item.TrimStartSeconds = request.Start.TotalSeconds;
@@ -1087,11 +1239,26 @@ internal sealed class ReviewTrimForm : Form
         item.ReviewedAt = DateTime.Now;
         item.FileSizeBytes = File.Exists(item.OutputPath) ? new FileInfo(item.OutputPath).Length : 0;
         item.Quality = new RecordingQualityResult { AudioExpected = item.Quality?.AudioExpected ?? true };
-        _persist();
+        if (!_persist())
+        {
+            throw new IOException("The trim was applied, but its review record could not be saved. " +
+                "The original remains in the Originals folder; resolve the save error before continuing.");
+        }
         RefreshVideoList();
+        return true;
+    }
+
+    private void AdvanceAfterQueuedReview(CaptureHistoryItem queued)
+    {
+        CaptureHistoryItem? next = OrderedNeedsReview().FirstOrDefault(item =>
+            item.Id != queued.Id && item.PendingReviewPromotion is null);
+        if (next is not null) SelectAndLoad(next);
+        else RefreshVideoList();
+        _status.Text = "Reviewed output queued; quality analysis will run when capture is idle.";
     }
 
     private List<CaptureHistoryItem> OrderedNeedsReview() => _historyItems
+        .Where(item => !item.HiddenFromReview && (_showAllProjects.Checked || item.ProjectId == _projectId))
         .Where(IsReviewableNeedsReview)
         .OrderByDescending(item => item.CapturedAt)
         .ToList();
@@ -1099,6 +1266,8 @@ internal sealed class ReviewTrimForm : Form
     private void AdvanceAfterSuccessfulCompletion(CaptureHistoryItem completed)
     {
         List<CaptureHistoryItem> ordered = _historyItems
+            .Where(item => item.Id == completed.Id ||
+                (!item.HiddenFromReview && (_showAllProjects.Checked || item.ProjectId == _projectId)))
             .Where(item => IsReviewableNeedsReview(item) || item.Id == completed.Id)
             .OrderByDescending(item => item.CapturedAt)
             .ToList();
@@ -1126,6 +1295,9 @@ internal sealed class ReviewTrimForm : Form
             _filter.SelectedIndex = 0;
         }
 
+        _refreshingList = true;
+        foreach (ListViewItem row in _videos.SelectedItems.Cast<ListViewItem>().ToArray()) row.Selected = false;
+        _refreshingList = false;
         _selected = item;
         RefreshVideoList();
         foreach (ListViewItem row in _videos.Items)
@@ -1210,10 +1382,7 @@ internal sealed class ReviewTrimForm : Form
     private void SetBusy(bool busy, string? status)
     {
         _busy = busy;
-        _saveTrim.Enabled = !busy;
-        _trimMethod.Enabled = !busy;
-        _noTrim.Enabled = !busy;
-        _skip.Enabled = !busy;
+        UpdateOperationAvailability();
         _blank.Enabled = !busy;
         _tvCommercial.Enabled = !busy;
         _doNotTransfer.Enabled = !busy;
@@ -1223,6 +1392,15 @@ internal sealed class ReviewTrimForm : Form
         {
             _status.Text = status;
         }
+    }
+
+    private void UpdateOperationAvailability()
+    {
+        bool enabled = !_busy && _videos.SelectedItems.Count == 1 && _selected?.PendingReviewPromotion is null;
+        _saveTrim.Enabled = enabled;
+        _trimMethod.Enabled = enabled;
+        _noTrim.Enabled = enabled;
+        _skip.Enabled = enabled;
     }
 
     private void UpdateSelectedLabels()
@@ -1236,9 +1414,12 @@ internal sealed class ReviewTrimForm : Form
         RecordingQualityResult? quality = _selected.Quality;
         _qualityText.Text = quality is null
             ? "QC: Pending"
-            : $"QC: {quality.State} - {quality.Details}" +
-              (quality.SilentSections.Count > 0 ? $" Silent sections: {string.Join(", ", quality.SilentSections)}" : "") +
-              (quality.SilentSourceVerified ? " (original silence verified)" : "");
+            : quality.SilentSourceVerified ? "QC: Source silence verified"
+            : quality.OtherWarning ? "QC: Recording issue - see Actions > QC details"
+            : quality.SilenceWarning ? (quality.SilentSections.Any(section => section.StartsWith("Both:", StringComparison.Ordinal))
+                ? "QC: Silent audio - review flagged intervals"
+                : "QC: Quiet or silent channel - review flagged intervals")
+            : $"QC: {quality.State}";
         _verifySilentSource.Enabled = quality is { State: QualityState.Warning, SilenceWarning: true, OtherWarning: false } &&
             RecordingQualityPolicy.MatchesFile(_selected, quality) && !quality.SilentSourceVerified;
         _retryQuality.Enabled = quality is not null && !quality.AwaitingFinalization;
@@ -1430,7 +1611,8 @@ internal sealed class ReviewTrimForm : Form
     {
         candidate = default;
 
-        if (item.ReviewStatus != CaptureReviewStatus.CompleteTrimmed ||
+        if (item.FinishedOutputPath is not null ||
+            item.ReviewStatus != CaptureReviewStatus.CompleteTrimmed ||
             item.TrimMethod is null ||
             string.IsNullOrWhiteSpace(item.OriginalBackupPath) ||
             string.IsNullOrWhiteSpace(item.OutputPath) ||
@@ -1566,6 +1748,8 @@ internal sealed class ReviewTrimForm : Form
 
     private static string StatusText(CaptureHistoryItem item)
     {
+        if (item.PendingReviewPromotion is { AwaitingCopy: true }) return "Copy queued";
+        if (item.PendingReviewPromotion is not null) return "Review saving";
         if (item.ReviewStatus == CaptureReviewStatus.NeedsReview && !File.Exists(item.OutputPath))
         {
             return "Missing File";

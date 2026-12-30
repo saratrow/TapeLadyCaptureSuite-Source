@@ -13,7 +13,12 @@
     <Compile Include="..\Models\AudioSourceInfo.cs" Link="AudioSourceInfo.cs" />
     <Compile Include="..\Services\AudioStatistics.cs" Link="AudioStatistics.cs" />
     <Compile Include="..\Services\BlankScreenDetection.cs" Link="BlankScreenDetection.cs" />
+    <Compile Include="..\Services\BlankEquipmentService.cs" Link="BlankEquipmentService.cs" />
     <Compile Include="..\Services\RecordingQualityService.cs" Link="RecordingQualityService.cs" />
+    <Compile Include="..\Services\ReviewQueuePolicy.cs" Link="ReviewQueuePolicy.cs" />
+    <Compile Include="..\Services\CaptureFileLayout.cs" Link="CaptureFileLayout.cs" />
+    <Compile Include="..\Services\ReviewPromotionService.cs" Link="ReviewPromotionService.cs" />
+    <Compile Include="..\Services\ReviewTrimService.cs" Link="ReviewTrimService.cs" />
     <Compile Include="..\Services\QualityProcessJob.cs" Link="QualityProcessJob.cs" />
     <Compile Include="..\Services\JpegPreviewPipe.cs" Link="JpegPreviewPipe.cs" />
     <Compile Include="..\Services\RecordingService.cs" Link="RecordingService.cs" />

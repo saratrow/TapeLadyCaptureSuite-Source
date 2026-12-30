@@ -48,6 +48,11 @@ internal static class ProjectDeliveryService
         var candidates = new List<DeliveryCandidate>();
         foreach (CaptureHistoryItem item in projectHistory.Where(IsDeliverableStatus))
         {
+            if (!IsSafeDeliveryPath(item))
+            {
+                reasons.Add($"Finished recording is not in the project delivery folder: {item.TapeLabel}.");
+                continue;
+            }
             if (!File.Exists(item.OutputPath))
             {
                 reasons.Add($"Finished recording is missing: {item.TapeLabel}.");
@@ -85,6 +90,34 @@ internal static class ProjectDeliveryService
         }
 
         return new DeliveryPlan(candidates, reasons);
+    }
+
+    private static bool IsSafeDeliveryPath(CaptureHistoryItem item)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(item.OutputPath) || !Path.IsPathFullyQualified(item.OutputPath) ||
+                CaptureFileLayout.IsInsideOriginals(item.OutputPath) ||
+                (!string.IsNullOrWhiteSpace(item.FinishedOutputPath) &&
+                 !string.Equals(Path.GetFullPath(item.OutputPath), Path.GetFullPath(item.FinishedOutputPath),
+                     StringComparison.OrdinalIgnoreCase)))
+                return false;
+            string? path = Path.GetFullPath(item.OutputPath);
+            while (!string.IsNullOrEmpty(path))
+            {
+                if ((File.Exists(path) || Directory.Exists(path)) &&
+                    (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                    return false;
+                string? parent = Path.GetDirectoryName(path);
+                if (string.Equals(parent, path, StringComparison.OrdinalIgnoreCase)) break;
+                path = parent;
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return false;
+        }
     }
 
     public static string GetRecommendedUsbCapacity(long payloadBytes)

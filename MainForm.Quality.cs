@@ -11,6 +11,7 @@ internal sealed partial class MainForm
     private Task? _qualityTask;
     private bool _qualitySuspended;
     private CaptureHistoryItem? _activePendingHistoryItem;
+    private readonly HashSet<Guid> _failedReviewRecoveries = [];
 
     private void StartQualityScheduler()
     {
@@ -33,6 +34,16 @@ internal sealed partial class MainForm
         {
             TryRecoverPromotedRecording(item);
         }
+        CaptureHistoryItem? pendingReview = _historyItems.FirstOrDefault(item =>
+            item.PendingReviewPromotion is not null && !_failedReviewRecoveries.Contains(item.Id) &&
+            !ReviewPromotionService.IsActive(item.Id));
+        if (pendingReview is not null)
+        {
+            _qualityCancellation?.Dispose();
+            _qualityCancellation = new CancellationTokenSource();
+            _qualityTask = RecoverReviewPromotionAsync(pendingReview, _qualityCancellation.Token);
+            return;
+        }
         foreach (CaptureHistoryItem item in _historyItems.Where(item =>
                      item.Quality is { State: QualityState.Passed or QualityState.Warning } quality &&
                      !RecordingQualityPolicy.MatchesFile(item, quality)))
@@ -41,11 +52,13 @@ internal sealed partial class MainForm
         }
 
         CaptureHistoryItem? next = _historyItems.FirstOrDefault(item =>
+            item.PendingReviewPromotion is null &&
             (item.Quality is null || item.Quality is { State: QualityState.Pending, AwaitingFinalization: false }));
         if (next is null)
         {
             return;
         }
+
         next.Quality ??= new RecordingQualityResult();
         if (!PersistWorkflowState())
         {
@@ -54,6 +67,28 @@ internal sealed partial class MainForm
         _qualityCancellation?.Dispose();
         _qualityCancellation = new CancellationTokenSource();
         _qualityTask = AnalyzeQualityAsync(next, _qualityCancellation.Token);
+    }
+
+    private async Task RecoverReviewPromotionAsync(CaptureHistoryItem item, CancellationToken token)
+    {
+        try
+        {
+            await ReviewPromotionService.RecoverAsync(item, PersistWorkflowState, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _failedReviewRecoveries.Add(item.Id);
+            MessageBox.Show(this, ex.Message, "Review Recovery Needs Attention",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            RefreshHistoryList();
+            _reviewTrimForm?.RefreshFromOwner();
+        }
     }
 
     private void TryRecoverPromotedRecording(CaptureHistoryItem item)
@@ -77,7 +112,7 @@ internal sealed partial class MainForm
         try
         {
             RecordingQualityResult result = await _qualityService.AnalyzeAsync(
-                _ffmpegPath!, item.OutputPath, original.AudioExpected, token);
+                _ffmpegPath!, item.OutputPath, original.AudioExpected, token, item.BlankScreenSignatures);
             token.ThrowIfCancellationRequested();
             if (!ReferenceEquals(item.Quality, original))
             {
@@ -136,6 +171,13 @@ internal sealed partial class MainForm
             ProjectName = _activeRecordingProject?.DisplayName ?? "",
             TapeLabel = _activeRecordingTapeTitle ?? "",
             OutputPath = outputPath,
+            FinishedOutputPath = Path.Combine(
+                Path.GetDirectoryName(Path.GetDirectoryName(outputPath)!)!, Path.GetFileName(outputPath)),
+            BlankScreenSignatures = GetSelectedBlankProfiles()
+                .Where(profile => BlankScreenDetection.ValidCalibration(profile.AudioCalibration) &&
+                    _audioDeviceCombo.SelectedItem is AudioSourceInfo source &&
+                    profile.AudioCalibration?.Source?.Matches(source) == true)
+                .Select(BlankEquipmentService.CopySignature).ToList(),
             Quality = new RecordingQualityResult
             {
                 AudioExpected = audioExpected,

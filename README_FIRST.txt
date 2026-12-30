@@ -88,18 +88,33 @@ Stop joins all segments without re-encoding them.
 
 BLANK SCREEN AND AUDIO QUALITY
 ------------------------------
-Blank auto-stop is off until a matching profile is selected and explicitly
-enabled. To learn a profile, start a test recording with the playback device
-showing its known standby screen, select Learn Blank Screen, and confirm the
-profile after ten stable samples. Select that profile before enabling blank
-auto-stop on a later recording. A different playback device needs its own
-profile. Blank auto-stop turns off again when recording ends.
+Use Manage beside the equipment dropdown to add an equipment profile for the
+connected playback deck. Select that equipment, start a test recording with its
+genuine blank screen displayed, and choose Learn Blank Screen. Keep the screen
+and its normal background audio present while the program learns both together.
+Repeat Learn Blank Screen for each standby or end-of-tape screen. All screens
+learned for the selected equipment are recognized automatically.
+
+Existing blank profiles are preserved as separate equipment profiles; they are
+never combined automatically. To combine screens from the same deck, use Manage,
+select the old profile and a screen, then use Move to choose the destination
+equipment. Remove the empty old profile only after checking it. Older screens
+without audio calibration remain preserved; relearn each such screen with the
+same equipment and audio source before relying on blank auto-stop.
+
+Blank auto-stop remains off until explicitly enabled. The last selected
+equipment is remembered separately for each capture device, input and audio
+source. It turns off again when recording ends. Transitions between recognized
+screens pause the countdown until the new screen is stable; unrecognized or
+stale evidence resets it.
 
 Even a calibrated screen can be indistinguishable from silent, stationary
 footage. Leave blank auto-stop off for irreplaceable material. Unavailable
-or stale video/audio monitoring prevents blank auto-stop. The recording
-monitor only permits blank auto-stop with fresh digital silence on both
-channels; analog noise may therefore prevent automatic stopping.
+or stale video/audio monitoring prevents blank auto-stop. The calibrated
+audio background is fixed, not adapted during customer recordings. Audio
+outside the calibrated background on either channel resets the blank timer.
+Very quiet source audio indistinguishable from that background may not be
+detected. Audio warnings and finalized-file QC remain independent.
 
 The recording audio warning is non-blocking. After finalization, quality
 analysis runs when capture is idle. Review & Trim shows pending and warning
@@ -107,6 +122,21 @@ states and allows retrying QC. Confirm a silent source only after checking
 the original source. Unresolved quality warnings block project completion
 and delivery. A failed or interrupted finalization remains in history for
 recovery; do not delete the hidden recovery folder.
+
+Review & Trim opens on the selected project. Use Actions > Show all projects
+to include other projects. Select multiple rows to remove them from the review
+list; this does not remove files or history, and unresolved QC still blocks
+completion and delivery. Select All and use Actions to restore hidden entries.
+Actions also contains QC details, links to flagged audio intervals, and the
+less frequently used review actions.
+
+New captures are saved in the project's Originals folder. Save Trim creates
+the finished file in the project folder without changing the original; No Trim
+Needed makes a verified copy without re-encoding. Skip for Now and non-transfer
+decisions leave the original in place. Copying, verification and final quality
+checks run when capture is idle. Pending work and unresolved quality warnings
+block delivery. Only approved finished files are transferred; Originals are
+never included. Existing recordings are not automatically moved.
 
 TEMPORARY FILES
 ---------------

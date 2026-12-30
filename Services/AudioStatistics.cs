@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 
 namespace TapeLadyCaptureSuite.Services;
 
@@ -48,29 +50,65 @@ internal static class RecordingAudioMonitoring
     }
 }
 
+internal enum DirectShowClockFailure
+{
+    None,
+    Malformed,
+    DelayedLog,
+    GraphMismatch,
+    DeviceTimestampAhead,
+    ClockUnavailable
+}
+
 internal static class DirectShowAudioClock
 {
+    private const double ClockToleranceSeconds = 0.25;
+    private const double ConservativeClockBiasSeconds = 0.75;
+    private static readonly Regex PacketClockPattern = new(
+        @"passing through packet of type (audio|video).*? timestamp\s+(\d+).*? graph timestamp\s+(\d+)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    public static bool TryValidatePacket(string line, long referenceTime, DateTime localNow)
+        => ValidatePacket(line, referenceTime, localNow) == DirectShowClockFailure.None;
+
+    public static DirectShowClockFailure ValidatePacket(string line, long referenceTime, DateTime localNow)
+    {
+        Match packet = PacketClockPattern.Match(line);
+        if (!packet.Success || line.Length < 23 ||
+            !DateTime.TryParseExact(line[..23], "yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out DateTime loggedAt) ||
+            !long.TryParse(packet.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out long chosen) ||
+            !long.TryParse(packet.Groups[3].Value, NumberStyles.None, CultureInfo.InvariantCulture, out long graph))
+            return DirectShowClockFailure.Malformed;
+        double logDelay = (localNow - loggedAt).TotalSeconds;
+        double graphAge = (referenceTime - graph) / 10_000_000d;
+        double chosenAhead = (chosen - referenceTime) / 10_000_000d;
+        if (logDelay < -0.002 || logDelay > ClockToleranceSeconds) return DirectShowClockFailure.DelayedLog;
+        if (graphAge < -ClockToleranceSeconds || graphAge > ClockToleranceSeconds) return DirectShowClockFailure.GraphMismatch;
+        return chosenAhead > ClockToleranceSeconds ? DirectShowClockFailure.DeviceTimestampAhead : DirectShowClockFailure.None;
+    }
+
+    public static bool TryGetReferenceOrigin(string line, long segmentStart, long arrival,
+        long referenceSampleTicks, long referenceTime, out long origin)
+    {
+        origin = 0;
+        if (segmentStart == 0 || arrival < segmentStart || referenceSampleTicks < segmentStart ||
+            referenceSampleTicks > arrival || referenceTime <= 0 ||
+            !TryParseStart(line, out double seconds))
+            return false;
+        double ticks = referenceSampleTicks +
+            (seconds - referenceTime / 10_000_000d - ConservativeClockBiasSeconds) * Stopwatch.Frequency;
+        if (!double.IsFinite(ticks) || ticks < segmentStart || ticks > arrival || ticks > long.MaxValue)
+            return false;
+        origin = (long)Math.Floor(ticks);
+        return true;
+    }
+
     public static bool TryGetOrigin(string line, long segmentStart, long arrival, out long origin)
     {
         origin = 0;
-        if (segmentStart == 0 || arrival < segmentStart ||
-            !line.TrimStart().StartsWith("Duration:", StringComparison.Ordinal))
-        {
+        if (segmentStart == 0 || arrival < segmentStart || !TryParseStart(line, out double seconds))
             return false;
-        }
-
-        int position = line.IndexOf("start:", StringComparison.Ordinal);
-        if (position < 0)
-        {
-            return false;
-        }
-        string value = line[(position + "start:".Length)..].TrimStart().Split(',', ' ', '\t')[0];
-        if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds) ||
-            !double.IsFinite(seconds) || seconds <= 0 ||
-            seconds > (double)long.MaxValue / Stopwatch.Frequency)
-        {
-            return false;
-        }
 
         long candidate = (long)Math.Round(seconds * Stopwatch.Frequency);
         if (candidate < segmentStart || candidate > arrival)
@@ -80,12 +118,52 @@ internal static class DirectShowAudioClock
         origin = candidate;
         return true;
     }
+
+    private static bool TryParseStart(string line, out double seconds)
+    {
+        seconds = 0;
+        int duration = line.IndexOf("Duration:", StringComparison.Ordinal);
+        int position = line.IndexOf("start:", StringComparison.Ordinal);
+        if (duration < 0 || position < duration) return false;
+        string value = line[(position + "start:".Length)..].TrimStart().Split(',', ' ', '\t')[0];
+        return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out seconds) &&
+            double.IsFinite(seconds) && seconds > 0 && seconds <= (double)long.MaxValue / Stopwatch.Frequency;
+    }
+}
+
+[ComImport, Guid("56A86897-0AD4-11CE-B03A-0020AF0BA770"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IDirectShowReferenceClock
+{
+    [PreserveSig]
+    int GetTime(out long time);
+}
+
+internal sealed class DirectShowSystemClock : IDisposable
+{
+    private readonly object _instance;
+    private readonly IDirectShowReferenceClock _clock;
+
+    public DirectShowSystemClock()
+    {
+        Type type = Type.GetTypeFromCLSID(new Guid("E436EBB1-524F-11CE-9F53-0020AF0BA770"), throwOnError: true)!;
+        _instance = Activator.CreateInstance(type) ?? throw new COMException("DirectShow system clock unavailable.");
+        _clock = (IDirectShowReferenceClock)_instance;
+    }
+
+    public bool TrySample(out long timestamp, out long referenceTime)
+    {
+        timestamp = Stopwatch.GetTimestamp();
+        return _clock.GetTime(out referenceTime) >= 0;
+    }
+
+    public void Dispose() => Marshal.ReleaseComObject(_instance);
 }
 
 internal sealed class AudioStatisticsParser
 {
     private readonly double?[] _values = new double?[4];
     private double? _mediaStartSeconds;
+    public bool InvalidWindow { get; private set; }
 
     public AudioMeasurement? Parse(string line)
     {
@@ -98,6 +176,7 @@ internal sealed class AudioStatisticsParser
         {
             Array.Clear(_values);
             _mediaStartSeconds = null;
+            InvalidWindow = false;
             int position = line.IndexOf("pts_time:", StringComparison.Ordinal);
             if (position >= 0)
             {
@@ -150,6 +229,7 @@ internal sealed class AudioStatisticsParser
         else
         {
             Array.Clear(_values);
+            InvalidWindow = true;
             return null;
         }
 

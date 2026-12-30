@@ -68,6 +68,32 @@ internal static class Program
                 var first = BlankScreenDetection.Analyze(frame, null);
                 Equal(BlankClassification.BlankCandidate, BlankScreenDetection.Classify(BlankScreenDetection.Analyze(frame, first), Profile(first)));
             });
+            await Test("blank timer carries across selected grey and black profiles", TestBlankProfileTransitions);
+            await Test("unselected black and dark footage do not qualify", TestUnselectedBlankProfiles);
+            await Test("audio and stale monitoring reset a profile transition", TestBlankTransitionSafety);
+            await Test("blank profile transition requires stable confirmation", TestBlankTransitionConfidence);
+            await Test("multiple existing blank profiles survive state reload", TestBlankProfilePersistence);
+            await Test("legacy blank profile loads without selection migration", TestLegacyBlankProfile);
+            await Test("legacy signatures migrate separately without data loss", TestEquipmentMigration);
+            await Test("equipment move preserves signatures and rejects incompatible targets", TestEquipmentMoves);
+            await Test("equipment selection persists per capture configuration", TestEquipmentSelection);
+            await Test("learned signature takes precedence over matching legacy screen", TestEquipmentSignatureSelection);
+            await Test("equipment signature transitions and automatic stop safeguards", TestEquipmentAutoStop);
+            await Test("review list scope and non-destructive removal persist safely", TestReviewQueue);
+            await Test("originals-first copy and review promotion survive restart", TestOriginalsFirstCopy);
+            await Test("originals-first trim preserves source and refuses overwrite", TestOriginalsFirstTrim);
+            await Test("queued trim recovery rejects changed files and destination collisions", TestQueuedTrimRecovery);
+            await Test("delivery never includes Originals files", TestOriginalsDeliveryGate);
+            string? appAssembly = Environment.GetEnvironmentVariable("TLCS_TEST_APP_ASSEMBLY");
+            if (!string.IsNullOrWhiteSpace(appAssembly))
+                await Test("equipment controls are present without legacy selection controls", () => TestEquipmentUi(appAssembly));
+            await Test("calibrated stereo noise qualifies only for its source", TestCalibratedNoise);
+            await Test("calibration rejects activity, invalid values and unstable noise", TestInvalidAudioCalibration);
+            await Test("audio calibration persists with existing profiles", TestAudioCalibrationPersistence);
+            await Test("calibrated blank evidence fails closed on stale and unavailable data", TestCalibratedEvidence);
+            await Test("every audio window can reset a calibrated blank interval", TestCalibratedAudioEvents);
+            await Test("profile transition uses target audio calibration", TestTransitionAudioCalibration);
+            await Test("blank audio event queue is bounded and reports overflow", TestBlankAudioQueue);
 
             AudioMeasurement silence = Measurement(double.NegativeInfinity, double.NegativeInfinity, double.NegativeInfinity, double.NegativeInfinity);
             long now = Stopwatch.GetTimestamp();
@@ -123,11 +149,14 @@ internal static class Program
             await Test("malformed statistics never produce measurement", () =>
             {
                 var parser = new AudioStatisticsParser();
-                Feed(parser, "[Parsed_ametadata_2 @ x] frame:0", "[Parsed_ametadata_2 @ x] lavfi.astats.1.Peak_level=bad",
+                Feed(parser, "[Parsed_ametadata_2 @ x] frame:0", "[Parsed_ametadata_2 @ x] lavfi.astats.1.Peak_level=bad");
+                Check(parser.InvalidWindow);
+                Feed(parser,
                     "[Parsed_ametadata_2 @ x] lavfi.astats.1.RMS_level=-30",
                     "[Parsed_ametadata_2 @ x] lavfi.astats.2.Peak_level=-30",
                     "[Parsed_ametadata_2 @ x] lavfi.astats.2.RMS_level=-30");
                 Check(parser.Parse("[Parsed_ametadata_2 @ x] frame:1") is null);
+                Check(!parser.InvalidWindow);
             });
             await Test("session frame resets incomplete statistics", () =>
             {
@@ -161,6 +190,26 @@ internal static class Program
                 Check(AudioStatisticsParser.VerifyRecordingFreshness(sample, segment, age) is null);
                 Check(AudioStatisticsParser.VerifyRecordingFreshness(sample, origin, age) is not null);
                 Check(AudioStatisticsParser.VerifyRecordingFreshness(sample with { MediaStartSeconds = 1 }, origin, age) is null);
+            });
+            await Test("DirectShow reference clock conversion validates graph and rejects delayed clocks", () =>
+            {
+                long now = Stopwatch.GetTimestamp();
+                long segment = now - 10 * Stopwatch.Frequency;
+                long reference = 12_345_000_000;
+                string header = "2026-12-30 10:00:00.000   Duration: N/A, start: 1230.000000, bitrate: 1536 kb/s";
+                Check(DirectShowAudioClock.TryGetReferenceOrigin(header, segment, now, now, reference, out long origin));
+                Check(origin < now - 4 * Stopwatch.Frequency);
+                var sample = silence with { Timestamp = now, MediaStartSeconds = 4 };
+                Check(AudioStatisticsParser.VerifyRecordingFreshness(sample, origin, age) is not null);
+                Check(AudioStatisticsParser.VerifyRecordingFreshness(sample with { MediaStartSeconds = 1 }, origin, age) is null);
+                DateTime wall = DateTime.Now;
+                string prefix = wall.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
+                string packet = $"{prefix} passing through packet of type audio size 100 timestamp {reference - 10000} orig timestamp {reference - 10000} graph timestamp {reference - 10000}";
+                Check(DirectShowAudioClock.TryValidatePacket(packet, reference, wall));
+                Check(!DirectShowAudioClock.TryValidatePacket(packet, reference + 5_000_000, wall));
+                Check(!DirectShowAudioClock.TryValidatePacket(packet, reference, wall.AddSeconds(1)));
+                Check(!DirectShowAudioClock.TryValidatePacket(packet.Replace("graph timestamp", "bad"), reference, wall));
+                Check(!DirectShowAudioClock.TryGetReferenceOrigin(header, now, now, now, reference, out _));
             });
             await Test("invalid or unrelated DirectShow timestamp origin fails closed", () =>
             {
@@ -249,6 +298,32 @@ internal static class Program
                     "if(lt(t\\,1)\\,0.1*sin(2*PI*440*t)\\,0)|0.1*sin(2*PI*660*t)");
                 Check(result.SilenceWarning && result.SilentSections.Any(section => section.StartsWith("Left:", StringComparison.Ordinal)));
             });
+            await Test("QC correlates silence with calibrated blank video", async () =>
+            {
+                string path = await Fixture("silence", "0|0");
+                using var image = MakeFrame(Color.Gray);
+                var profile = Profile(BlankScreenDetection.Analyze(image, null));
+                var result = await new RecordingQualityService().AnalyzeAsync(_ffmpeg, path, true, CancellationToken.None, [profile]);
+                if (result.SilenceWarning || result.State != QualityState.Passed)
+                    throw new InvalidOperationException($"QC {result.State}: {string.Join(", ", result.SilentSections)}");
+            });
+            await Test("blank video does not excuse a single silent audio channel", async () =>
+            {
+                string path = await Fixture("one-channel", "0.1*sin(2*PI*440*t)|0");
+                using var image = MakeFrame(Color.Gray);
+                var profile = Profile(BlankScreenDetection.Analyze(image, null));
+                var result = await new RecordingQualityService().AnalyzeAsync(_ffmpeg, path, true, CancellationToken.None, [profile]);
+                Check(result.SilenceWarning && result.SilentSections.Any(section => section.StartsWith("Right:", StringComparison.Ordinal)));
+            });
+            await Test("blank correlation retains silent content outside confirmed intervals", () =>
+            {
+                List<string> remaining = RecordingQualityService.ExcludeConfirmedBlank(
+                    ["Both: 0s - 20s", "Left: 0s - 20s", "Right: 0s - 20s"], [(5, 15)]);
+                Check(remaining.Contains("Both: 0s - 5s") && remaining.Contains("Both: 15s - 20s"));
+                Check(remaining.Count == 6);
+                Check(RecordingQualityService.ExcludeConfirmedBlank(["Left: 0s - 20s"], [(0, 20)])
+                    .SequenceEqual(["Left: 0s - 20s"]));
+            });
             await Test("QC flags audio shorter than video", async () =>
             {
                 string path = await Fixture("short-audio", "0.1*sin(2*PI*440*t)|0.1*sin(2*PI*440*t)", 2);
@@ -321,8 +396,10 @@ internal static class Program
 
     private static async Task Test(string name, Func<Task> action)
     {
+        string? filter = Environment.GetEnvironmentVariable("TLCS_TEST_FILTER");
+        if (!string.IsNullOrWhiteSpace(filter) && !name.Contains(filter, StringComparison.OrdinalIgnoreCase)) return;
         try { await action(); _passed++; Console.WriteLine($"PASS {name}"); }
-        catch (Exception ex) { _failed++; Console.WriteLine($"FAIL {name}: {ex.Message}"); }
+        catch (Exception ex) { _failed++; Console.WriteLine($"FAIL {name}: {ex}"); }
     }
 
     private static Bitmap MakeFrame(Color color)
@@ -338,6 +415,566 @@ internal static class Program
         Red = frame.Red, Green = frame.Green, Blue = frame.Blue,
         ColorVariation = frame.ColorVariation, EdgeDetail = frame.EdgeDetail
     };
+
+    private static void TestEquipmentMigration()
+    {
+        var source = new AudioSourceInfo(AudioSourceKind.VideoDevicePin, "EZCAP", "capture", "Output3");
+        var audio = Measurement(-59, -77, -60, -78);
+        var grey = new BlankScreenProfile { Name = "Grey", VideoDevice = "capture", Input = "S-Video", Red = 120 };
+        grey.AudioCalibration = BlankScreenDetection.LearnAudio(Enumerable.Repeat(audio, 5).ToArray(), source);
+        var black = new BlankScreenProfile { Name = "Black", VideoDevice = "capture", Input = "S-Video" };
+        var state = new AppState { BlankProfiles = [grey, black] };
+        Check(BlankEquipmentService.MigrateLegacy(state));
+        Check(state.LegacyBlankProfilesMigrated && state.BlankEquipmentProfiles.Count == 2 && state.BlankProfiles.Count == 2);
+        Check(state.BlankEquipmentProfiles[0].Signatures.Single().Id == grey.Id);
+        Check(state.BlankEquipmentProfiles[1].Signatures.Single().Id == black.Id);
+        Check(!ReferenceEquals(grey, state.BlankEquipmentProfiles[0].Signatures[0]));
+        Check(BlankScreenDetection.AudioMatches(state.BlankEquipmentProfiles[0].Signatures[0].AudioCalibration, source, audio));
+        Check(!BlankEquipmentService.MigrateLegacy(state) && state.BlankEquipmentProfiles.Count == 2);
+        string path = Path.Combine(_folder, "equipment-migration", "state.json");
+        AppStateService.Save(state, path);
+        AppState loaded = AppStateService.Load(path);
+        Check(!BlankEquipmentService.MigrateLegacy(loaded) && loaded.BlankProfiles.Count == 2 &&
+            loaded.BlankEquipmentProfiles.Count == 2);
+        var duplicate = new AppState
+        {
+            BlankProfiles = [grey, grey],
+        };
+        bool rejected = false;
+        try { BlankEquipmentService.MigrateLegacy(duplicate); }
+        catch (InvalidDataException) { rejected = true; }
+        Check(rejected && duplicate.BlankEquipmentProfiles.Count == 0 && !duplicate.LegacyBlankProfilesMigrated);
+    }
+
+    private static void TestReviewQueue()
+    {
+        Guid firstProject = Guid.NewGuid(), secondProject = Guid.NewGuid();
+        string media = Path.Combine(_folder, "review-item.mp4");
+        File.WriteAllText(media, "test");
+        var first = new CaptureHistoryItem { ProjectId = firstProject, OutputPath = media };
+        var second = new CaptureHistoryItem { ProjectId = secondProject, OutputPath = media };
+        Check(ReviewQueuePolicy.Includes(first, firstProject, false, 0));
+        Check(!ReviewQueuePolicy.Includes(second, firstProject, false, 0));
+        Check(ReviewQueuePolicy.Includes(second, firstProject, true, 0));
+        Check(!ReviewQueuePolicy.SetHidden([first, second], true, () => false));
+        Check(!first.HiddenFromReview && !second.HiddenFromReview);
+        string path = Path.Combine(_folder, "review-queue", "state.json");
+        var state = new AppState { History = [first, second] };
+        Check(ReviewQueuePolicy.SetHidden([first, second], true, () =>
+        {
+            AppStateService.Save(state, path);
+            return true;
+        }));
+        var saved = AppStateService.Load(path).History;
+        Check(saved.Count == 2 && saved.All(item => item.HiddenFromReview));
+        Check(File.Exists(media) && !ReviewQueuePolicy.Includes(saved[0], firstProject, false, 0));
+        Check(ReviewQueuePolicy.Includes(saved[0], firstProject, false, 2));
+        Check(RecordingQualityPolicy.IsUnresolved(saved[0]));
+        Check(ReviewQueuePolicy.SetHidden(saved, false, () => true));
+        Check(saved.All(item => !item.HiddenFromReview));
+    }
+
+    private static async Task TestOriginalsFirstCopy()
+    {
+        string folder = Path.Combine(_folder, "originals-copy");
+        string finished = Path.Combine(folder, "tape.mp4");
+        string original = CaptureFileLayout.OriginalPath(finished);
+        Directory.CreateDirectory(Path.GetDirectoryName(original)!);
+        await File.WriteAllTextAsync(original, "original-data");
+        var item = new CaptureHistoryItem { OutputPath = original, FinishedOutputPath = finished };
+        string statePath = Path.Combine(folder, "state.json");
+        var state = new AppState { History = [item] };
+        bool Persist() { AppStateService.Save(state, statePath); return true; }
+        ReviewPromotionService.QueueCopy(item, Persist);
+        Check(item.PendingReviewPromotion is { AwaitingCopy: true } && !File.Exists(finished));
+        state = AppStateService.Load(statePath);
+        item = state.History.Single();
+        int saveCount = 0;
+        bool FailAfterMove()
+        {
+            saveCount++;
+            if (saveCount == 2) return false;
+            return Persist();
+        }
+        bool failed = false;
+        try { await ReviewPromotionService.RecoverAsync(item, FailAfterMove, CancellationToken.None); }
+        catch (IOException) { failed = true; }
+        Check(failed && File.Exists(original) && File.Exists(finished) && item.PendingReviewPromotion is not null);
+        state = AppStateService.Load(statePath);
+        item = state.History.Single();
+        await ReviewPromotionService.RecoverAsync(item, Persist, CancellationToken.None);
+        Check(item.PendingReviewPromotion is null && item.ReviewStatus == CaptureReviewStatus.CompleteNoTrimNeeded);
+        Check(item.OutputPath == finished && item.OriginalBackupPath == original && item.Quality?.State == QualityState.Pending);
+        Check(await File.ReadAllTextAsync(original) == await File.ReadAllTextAsync(finished));
+        Check(RecordingQualityPolicy.IsUnresolved(item));
+    }
+
+    private static async Task TestOriginalsFirstTrim()
+    {
+        string folder = Path.Combine(_folder, "originals-trim");
+        string finished = Path.Combine(folder, "tape.mp4");
+        string original = CaptureFileLayout.OriginalPath(finished);
+        Directory.CreateDirectory(Path.GetDirectoryName(original)!);
+        File.Copy(await Fixture("active", "0.1*sin(2*PI*440*t)|0.1*sin(2*PI*660*t)"), original);
+        long length = new FileInfo(original).Length;
+        var item = new CaptureHistoryItem { OutputPath = original, FinishedOutputPath = finished };
+        var request = new TrimRequest(item, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5), TrimMethod.FastLossless, 7);
+        var result = await new ReviewTrimService().TrimAsync(_ffmpeg, request, CancellationToken.None);
+        Check(result.StagingPath is not null && File.Exists(result.StagingPath) && !File.Exists(finished));
+        ReviewPromotionService.QueueTrim(item, result.StagingPath!,
+            7, result.FinalDurationSeconds, 1, 5, TrimMethod.FastLossless, () => true);
+        await ReviewPromotionService.RecoverAsync(item, () => true, CancellationToken.None);
+        Check(File.Exists(original) && new FileInfo(original).Length == length && File.Exists(finished));
+        Check(item.OutputPath == finished && item.OriginalBackupPath == original && item.Quality?.State == QualityState.Pending);
+        item.OutputPath = original;
+        bool failed = false;
+        try { await new ReviewTrimService().TrimAsync(_ffmpeg, request, CancellationToken.None); }
+        catch (IOException) { failed = true; }
+        Check(failed && File.Exists(original) && File.Exists(finished));
+    }
+
+    private static void TestOriginalsDeliveryGate()
+    {
+        string folder = Path.Combine(_folder, "originals-delivery");
+        string finished = Path.Combine(folder, "tape.mp4");
+        string original = CaptureFileLayout.OriginalPath(finished);
+        Directory.CreateDirectory(Path.GetDirectoryName(original)!);
+        File.WriteAllText(original, "original");
+        var project = new CustomerProject { IsCompleted = true };
+        var item = new CaptureHistoryItem { ProjectId = project.Id, OutputPath = original,
+            FinishedOutputPath = finished, ReviewStatus = CaptureReviewStatus.CompleteNoTrimNeeded };
+        DeliveryPlan plan = ProjectDeliveryService.BuildPlan(project, [item]);
+        Check(!plan.CanDeliver && plan.Candidates.Count == 0 &&
+            plan.BlockingReasons.Any(reason => reason.Contains("delivery folder", StringComparison.Ordinal)));
+        Check(CaptureFileLayout.IsInsideOriginals(original) && !CaptureFileLayout.IsInsideOriginals(finished));
+        item.OutputPath = "invalid\0path";
+        plan = ProjectDeliveryService.BuildPlan(project, [item]);
+        Check(!plan.CanDeliver && plan.Candidates.Count == 0);
+    }
+
+    private static async Task TestQueuedTrimRecovery()
+    {
+        string folder = Path.Combine(_folder, "trim-recovery");
+        string finished = Path.Combine(folder, "tape.mp4");
+        string original = CaptureFileLayout.OriginalPath(finished);
+        Directory.CreateDirectory(Path.GetDirectoryName(original)!);
+        await File.WriteAllTextAsync(original, "original");
+        string staged = Path.Combine(folder, ".tlcs-review-test.mp4");
+        await File.WriteAllTextAsync(staged, "prepared trim");
+        var item = new CaptureHistoryItem { OutputPath = original, FinishedOutputPath = finished };
+        string statePath = Path.Combine(folder, "state.json");
+        var state = new AppState { History = [item] };
+        bool Persist() { AppStateService.Save(state, statePath); return true; }
+        bool rejected = false;
+        try { ReviewPromotionService.QueueTrim(item, staged, 10, 5, 1, 6, TrimMethod.FastLossless, () => false); }
+        catch (IOException) { rejected = true; }
+        Check(rejected && item.PendingReviewPromotion is null && File.Exists(staged));
+        ReviewPromotionService.QueueTrim(item, staged, 10, 5, 1, 6, TrimMethod.FastLossless, Persist);
+        state = AppStateService.Load(statePath);
+        item = state.History.Single();
+        await File.AppendAllTextAsync(staged, "changed");
+        rejected = false;
+        try { await ReviewPromotionService.RecoverAsync(item, Persist, CancellationToken.None); }
+        catch (IOException) { rejected = true; }
+        Check(rejected && File.Exists(original) && !File.Exists(finished) && item.PendingReviewPromotion is not null);
+        await File.WriteAllTextAsync(staged, "prepared trim");
+        File.SetLastWriteTimeUtc(staged, item.PendingReviewPromotion!.ModifiedUtc);
+        await File.WriteAllTextAsync(finished, "existing");
+        rejected = false;
+        try { await ReviewPromotionService.RecoverAsync(item, Persist, CancellationToken.None); }
+        catch (IOException) { rejected = true; }
+        Check(rejected && await File.ReadAllTextAsync(finished) == "existing" && File.Exists(staged));
+    }
+
+    private static void TestEquipmentMoves()
+    {
+        var grey = new BlankScreenProfile { Name = "Grey", VideoDevice = "capture", Input = "S-Video" };
+        var black = new BlankScreenProfile { Name = "Black", VideoDevice = "capture", Input = "S-Video" };
+        var deck = new BlankEquipmentProfile { Name = "Deck", VideoDevice = "capture", Input = "S-Video", Signatures = [grey] };
+        var old = new BlankEquipmentProfile { Name = "End", VideoDevice = "capture", Input = "S-Video", Signatures = [black] };
+        var incompatible = new BlankEquipmentProfile { VideoDevice = "other", Input = "S-Video" };
+        bool rejected = false;
+        try { BlankEquipmentService.MoveSignature(old, incompatible, black); }
+        catch (InvalidOperationException) { rejected = true; }
+        Check(rejected && old.Signatures.Single() == black && incompatible.Signatures.Count == 0);
+        BlankEquipmentService.MoveSignature(old, deck, black);
+        Check(old.Signatures.Count == 0 && deck.Signatures.Count == 2 && deck.Signatures[1].Id == black.Id);
+        string path = Path.Combine(_folder, "equipment-move", "state.json");
+        AppStateService.Save(new AppState { LegacyBlankProfilesMigrated = true, BlankEquipmentProfiles = [deck, old] }, path);
+        AppState loaded = AppStateService.Load(path);
+        Check(loaded.BlankEquipmentProfiles[0].Signatures.Select(item => item.Id).SequenceEqual([grey.Id, black.Id]));
+    }
+
+    private static void TestEquipmentSelection()
+    {
+        var first = new AudioSourceInfo(AudioSourceKind.VideoDevicePin, "EZCAP", "capture", "Output3");
+        var other = first with { PinName = "Other" };
+        var selections = new List<BlankEquipmentSelection>();
+        Guid grey = Guid.NewGuid(), black = Guid.NewGuid(), replacement = Guid.NewGuid();
+        BlankEquipmentService.RememberSelection(selections, "device", "S-Video", first, grey);
+        BlankEquipmentService.RememberSelection(selections, "device", "S-Video", other, black);
+        BlankEquipmentService.RememberSelection(selections, "device", "Composite", first, black);
+        BlankEquipmentService.RememberSelection(selections, "DEVICE", "S-Video", first, replacement);
+        string path = Path.Combine(_folder, "equipment-selection", "state.json");
+        AppStateService.Save(new AppState { BlankEquipmentSelections = selections }, path);
+        var saved = AppStateService.Load(path).BlankEquipmentSelections;
+        Check(saved.Count == 3 && saved.Single(item => BlankEquipmentService.Matches(item, "device", "S-Video", first)).EquipmentId == replacement);
+        Check(saved.Single(item => BlankEquipmentService.Matches(item, "device", "S-Video", other)).EquipmentId == black);
+        Check(saved.Single(item => BlankEquipmentService.Matches(item, "device", "Composite", first)).EquipmentId == black);
+        Check(!saved.Any(item => BlankEquipmentService.Matches(item, "different", "S-Video", first)));
+    }
+
+    private static void TestEquipmentSignatureSelection()
+    {
+        using var image = MakeFrame(Color.Gray);
+        BlankFrameFeatures first = BlankScreenDetection.Analyze(image, null);
+        var source = new AudioSourceInfo(AudioSourceKind.VideoDevicePin, "EZCAP", "capture", "Output3");
+        var quiet = Measurement(-59, -77, -60, -78);
+        BlankScreenProfile legacy = Profile(first);
+        legacy.VideoDevice = "device"; legacy.Input = "S-Video";
+        BlankScreenProfile learned = Profile(first);
+        learned.VideoDevice = "device"; learned.Input = "S-Video";
+        learned.AudioCalibration = BlankScreenDetection.LearnAudio(Enumerable.Repeat(quiet, 5).ToArray(), source);
+        var equipment = new BlankEquipmentProfile
+        {
+            VideoDevice = "device", Input = "S-Video", Signatures = [legacy, learned]
+        };
+        var active = BlankEquipmentService.ActiveSignatures(equipment, "DEVICE", "S-Video", source, quiet);
+        var assessment = BlankScreenDetection.Assess(BlankScreenDetection.Analyze(image, first), active, null);
+        Check(assessment.ProfileId == learned.Id);
+        Check(BlankScreenDetection.BlockReason(true, false, active[0], source, assessment.Classification,
+            Stopwatch.GetTimestamp(), quiet, TimeSpan.FromSeconds(3), true) is null);
+        Check(BlankEquipmentService.ActiveSignatures(equipment, "different", "S-Video", source, quiet).Count == 0);
+    }
+
+    private static void TestEquipmentAutoStop()
+    {
+        using var greyImage = MakeFrame(Color.Gray);
+        using var blackImage = MakeFrame(Color.Black);
+        var greyFrame = BlankScreenDetection.Analyze(greyImage, null);
+        var blackFrame = BlankScreenDetection.Analyze(blackImage, null);
+        var equipment = new BlankEquipmentProfile { Signatures = [Profile(greyFrame), Profile(blackFrame)] };
+        var timer = new BlankScreenTimer();
+        long start = Stopwatch.GetTimestamp(), f = Stopwatch.Frequency;
+        var grey = BlankScreenDetection.Assess(BlankScreenDetection.Analyze(greyImage, greyFrame), equipment.Signatures, null);
+        timer.Update(grey, true, true, 0, start);
+        Check(!timer.ShouldStop(true, true, TimeSpan.FromSeconds(5), start + 4 * f));
+        var blackTransition = BlankScreenDetection.Assess(BlankScreenDetection.Analyze(blackImage, greyFrame), equipment.Signatures, timer.LastProfileId);
+        timer.Update(blackTransition, true, true, 0, start + 4 * f);
+        Check(!timer.ShouldStop(true, true, TimeSpan.FromSeconds(5), start + 9 * f));
+        var black = BlankScreenDetection.Assess(BlankScreenDetection.Analyze(blackImage, blackFrame), equipment.Signatures, timer.LastProfileId);
+        timer.Update(black, true, true, 0, start + 9 * f);
+        Check(!timer.ShouldStop(true, false, TimeSpan.FromSeconds(5), start + 10 * f));
+        Check(!timer.ShouldStop(false, true, TimeSpan.FromSeconds(5), start + 10 * f));
+        Check(timer.ShouldStop(true, true, TimeSpan.FromSeconds(5), start + 10 * f));
+        timer.Update(black, true, false, 0, start + 11 * f);
+        Check(!timer.ShouldStop(true, true, TimeSpan.FromSeconds(5), start + 20 * f));
+    }
+
+    private static void TestEquipmentUi(string assemblyPath)
+    {
+        Exception? error = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                Assembly assembly = Assembly.LoadFrom(assemblyPath);
+                Type type = assembly.GetType("TapeLadyCaptureSuite.MainForm", throwOnError: true)!;
+                using var form = (System.Windows.Forms.Form)Activator.CreateInstance(type, nonPublic: true)!;
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                var combo = (System.Windows.Forms.ComboBox)type.GetField("_equipmentProfileCombo", flags)!.GetValue(form)!;
+                var learn = (System.Windows.Forms.Button)type.GetField("_learnBlankButton", flags)!.GetValue(form)!;
+                var manage = (System.Windows.Forms.Button)type.GetField("_manageEquipmentButton", flags)!.GetValue(form)!;
+                Check(combo.DropDownStyle == System.Windows.Forms.ComboBoxStyle.DropDownList && combo.Parent is not null);
+                Check(learn.Text == "Learn Blank Screen" && learn.Parent == combo.Parent);
+                Check(manage.Text == "Manage..." && manage.Parent == combo.Parent);
+                Check(type.GetField("_blankProfilesButton", flags) is null && type.GetField("_learnBlankAudioButton", flags) is null);
+            }
+            catch (Exception ex) { error = ex; }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        if (error is not null) throw new InvalidOperationException("Equipment interface failed to initialize.", error);
+    }
+
+    private static void TestCalibratedNoise()
+    {
+        var source = new AudioSourceInfo(AudioSourceKind.VideoDevicePin, "EZCAP", "capture", "Output3");
+        var background = Measurement(-59, -77, -60, -78);
+        BlankAudioCalibration calibration = BlankScreenDetection.LearnAudio(
+            Enumerable.Repeat(background, 5).ToArray(), source) ?? throw new InvalidOperationException("Calibration failed.");
+        Check(BlankScreenDetection.AudioMatches(calibration, source, Measurement(-55, -75, -57, -76)));
+        Check(!BlankScreenDetection.AudioMatches(calibration, source, Measurement(-59, -77, -53, -78)));
+        Check(!BlankScreenDetection.AudioMatches(calibration, source, Measurement(-59, -73, -60, -78)));
+        Check(!BlankScreenDetection.AudioMatches(calibration, source, Measurement(-59, -77, -60, -55)));
+        Check(!BlankScreenDetection.AudioMatches(calibration, source with { PinName = "other" }, background));
+        Check(!BlankScreenDetection.AudioMatches(calibration, source, null));
+        Check(!BlankScreenDetection.AudioMatches(null, source, background));
+        Check(!BlankScreenDetection.AudioMatches(calibration, source, background with { LeftRmsDb = double.NaN }));
+    }
+
+    private static void TestInvalidAudioCalibration()
+    {
+        var source = new AudioSourceInfo(AudioSourceKind.VideoDevicePin, "EZCAP", "capture", "Output3");
+        var quiet = Measurement(-60, -77, -60, -77);
+        Check(BlankScreenDetection.LearnAudio(Enumerable.Repeat(quiet, 4).ToArray(), source) is null);
+        Check(BlankScreenDetection.LearnAudio(Enumerable.Repeat(quiet, 5).ToArray(), null) is null);
+        Check(BlankScreenDetection.LearnAudio(Enumerable.Repeat(quiet with { RightPeakDb = -20 }, 5).ToArray(), source) is null);
+        Check(BlankScreenDetection.LearnAudio(Enumerable.Repeat(quiet with { LeftRmsDb = double.NaN }, 5).ToArray(), source) is null);
+        Check(BlankScreenDetection.LearnAudio([quiet, quiet, quiet, quiet, quiet with { LeftRmsDb = -68 }], source) is null);
+        Check(BlankScreenDetection.LearnAudio(Enumerable.Repeat(quiet with { LeftPeakDb = -50 }, 5).ToArray(), source) is null);
+    }
+
+    private static void TestAudioCalibrationPersistence()
+    {
+        string path = Path.Combine(_folder, "audio-profile", "state.json");
+        var source = new AudioSourceInfo(AudioSourceKind.VideoDevicePin, "EZCAP", "capture", "Output3");
+        var background = Measurement(-59, -77, -60, -78);
+        var profile = new BlankScreenProfile
+        {
+            AudioCalibration = BlankScreenDetection.LearnAudio(Enumerable.Repeat(background, 5).ToArray(), source)
+        };
+        AppStateService.Save(new AppState { BlankProfiles = [profile] }, path);
+        BlankScreenProfile saved = AppStateService.Load(path).BlankProfiles.Single();
+        Equal(profile.Id, saved.Id);
+        Check(BlankScreenDetection.AudioMatches(saved.AudioCalibration, source, background));
+    }
+
+    private static void TestCalibratedEvidence()
+    {
+        var source = new AudioSourceInfo(AudioSourceKind.VideoDevicePin, "EZCAP", "capture", "Output3");
+        var quiet = Measurement(-59, -77, -60, -78);
+        var profile = new BlankScreenProfile
+        {
+            AudioCalibration = BlankScreenDetection.LearnAudio(Enumerable.Repeat(quiet, 5).ToArray(), source)
+        };
+        long now = Stopwatch.GetTimestamp();
+        TimeSpan age = TimeSpan.FromSeconds(3);
+        string? Gate(BlankScreenProfile? selected, AudioSourceInfo? audioSource, BlankClassification classification,
+            long frame, AudioMeasurement? audio) =>
+            BlankScreenDetection.BlockReason(true, false, selected, audioSource, classification, frame, audio, age, true);
+        Check(Gate(profile, source, BlankClassification.BlankCandidate, now, quiet) is null);
+        Check(Gate(profile, source, BlankClassification.Unknown, now, quiet) is not null);
+        Check(Gate(null, source, BlankClassification.BlankCandidate, now, quiet) is not null);
+        Check(Gate(profile, source, BlankClassification.BlankCandidate, now - 10 * Stopwatch.Frequency, quiet) is not null);
+        Check(Gate(profile, source, BlankClassification.BlankCandidate, now, null) is not null);
+        Check(Gate(profile, source, BlankClassification.BlankCandidate, now, quiet with { Timestamp = now - 10 * Stopwatch.Frequency }) is not null);
+        Check(Gate(profile, source with { PinName = "other" }, BlankClassification.BlankCandidate, now, quiet) is not null);
+        Check(Gate(profile, source, BlankClassification.BlankCandidate, now, quiet with { RightPeakDb = -20 }) is not null);
+        profile.AudioCalibration = null;
+        Check(Gate(profile, source, BlankClassification.BlankCandidate, now, quiet) is not null);
+    }
+
+    private static void TestCalibratedAudioEvents()
+    {
+        var source = new AudioSourceInfo(AudioSourceKind.VideoDevicePin, "EZCAP", "capture", "Output3");
+        var quiet = Measurement(-59, -77, -60, -78) with { SegmentGeneration = 42 };
+        var profile = new BlankScreenProfile
+        {
+            AudioCalibration = BlankScreenDetection.LearnAudio(Enumerable.Repeat(quiet, 5).ToArray(), source)
+        };
+        var assessment = new BlankFrameAssessment(BlankClassification.BlankCandidate, profile.Id);
+        TimeSpan age = TimeSpan.FromSeconds(3);
+        foreach (AudioMeasurement? violation in new AudioMeasurement?[]
+        {
+            null, quiet with { RightPeakDb = -20 }, quiet with { SegmentGeneration = 41 },
+            quiet with { Timestamp = Stopwatch.GetTimestamp() - 10 * Stopwatch.Frequency },
+            quiet with { LeftRmsDb = double.NaN }
+        })
+        {
+            var timer = new BlankScreenTimer();
+            timer.Update(assessment, true, true, 0, Stopwatch.GetTimestamp());
+            Check(timer.ObserveAudio(quiet, profile, source, 42, age) is null && timer.IsActive);
+            Check(timer.ObserveAudio(violation, profile, source, 42, age) is not null && !timer.IsActive);
+            timer.ObserveAudio(quiet, profile, source, 42, age);
+            Check(!timer.IsActive);
+        }
+    }
+
+    private static void TestTransitionAudioCalibration()
+    {
+        var source = new AudioSourceInfo(AudioSourceKind.VideoDevicePin, "EZCAP", "capture", "Output3");
+        var greyAudio = Measurement(-70, -85, -70, -85) with { SegmentGeneration = 1 };
+        var blackAudio = Measurement(-59, -77, -60, -78) with { SegmentGeneration = 1 };
+        var grey = new BlankScreenProfile
+        {
+            AudioCalibration = BlankScreenDetection.LearnAudio(Enumerable.Repeat(greyAudio, 5).ToArray(), source)
+        };
+        var black = new BlankScreenProfile
+        {
+            AudioCalibration = BlankScreenDetection.LearnAudio(Enumerable.Repeat(blackAudio, 5).ToArray(), source)
+        };
+        var timer = new BlankScreenTimer();
+        long start = Stopwatch.GetTimestamp();
+        timer.Update(new BlankFrameAssessment(BlankClassification.BlankCandidate, grey.Id), true, true, 0, start);
+        timer.Update(new BlankFrameAssessment(BlankClassification.ProfileTransition, black.Id), true, true, 0,
+            start + Stopwatch.Frequency);
+        Check(timer.AudioProfileId == black.Id);
+        Check(timer.ObserveAudio(blackAudio, black, source, 1, TimeSpan.FromSeconds(3)) is null);
+        timer.Update(new BlankFrameAssessment(BlankClassification.BlankCandidate, black.Id), true, true, 0,
+            start + 2 * Stopwatch.Frequency);
+        Check(timer.IsActive && timer.GetElapsed(start + 3 * Stopwatch.Frequency) == TimeSpan.FromSeconds(2));
+    }
+
+    private static void TestBlankAudioQueue()
+    {
+        using var recording = new RecordingService();
+        MethodInfo publish = typeof(RecordingService).GetMethod("PublishBlankAudio", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("Blank audio publisher missing.");
+        var sample = Measurement(-59, -77, -60, -78);
+        for (int i = 0; i < 40; i++) publish.Invoke(recording, [sample]);
+        Check(recording.TakeBlankAudioOverflow());
+        Check(!recording.TakeBlankAudioOverflow());
+        int count = 0;
+        while (recording.TryReadBlankAudio(out _)) count++;
+        Equal(32, count);
+    }
+
+    private static void TestBlankProfileTransitions()
+    {
+        using var grey = MakeFrame(Color.Gray);
+        using var black = MakeFrame(Color.Black);
+        BlankFrameFeatures greyFirst = BlankScreenDetection.Analyze(grey, null);
+        BlankFrameFeatures blackFirst = BlankScreenDetection.Analyze(black, null);
+        BlankScreenProfile[] profiles = [Profile(greyFirst), Profile(blackFirst)];
+        BlankFrameFeatures greyStable = BlankScreenDetection.Analyze(grey, greyFirst);
+        var timer = new BlankScreenTimer();
+        long start = Stopwatch.GetTimestamp();
+        long frequency = Stopwatch.Frequency;
+        BlankFrameAssessment initial = BlankScreenDetection.Assess(greyStable, profiles, null);
+        Equal(BlankClassification.BlankCandidate, initial.Classification);
+        timer.Update(initial, true, true, 0, start);
+        BlankFrameFeatures blackChange = BlankScreenDetection.Analyze(black, greyStable);
+        BlankFrameAssessment toBlack = BlankScreenDetection.Assess(blackChange, profiles, timer.LastProfileId);
+        Equal(BlankClassification.ProfileTransition, toBlack.Classification);
+        timer.Update(toBlack, true, true, 0, start + 5 * frequency);
+        Check(timer.IsActive && timer.IsTransitioning && timer.GetElapsed(start + 8 * frequency) == TimeSpan.FromSeconds(5));
+        BlankFrameFeatures blackStable = BlankScreenDetection.Analyze(black, blackChange);
+        BlankFrameAssessment confirmed = BlankScreenDetection.Assess(blackStable, profiles, timer.LastProfileId);
+        Equal(BlankClassification.BlankCandidate, confirmed.Classification);
+        timer.Update(confirmed, true, true, 0, start + 8 * frequency);
+        Check(timer.IsActive && !timer.IsTransitioning && timer.GetElapsed(start + 10 * frequency) == TimeSpan.FromSeconds(7));
+        BlankFrameFeatures greyChange = BlankScreenDetection.Analyze(grey, blackStable);
+        timer.Update(BlankScreenDetection.Assess(greyChange, profiles, timer.LastProfileId), true, true, 0, start + 10 * frequency);
+        Check(timer.IsTransitioning);
+        BlankFrameFeatures greyAgain = BlankScreenDetection.Analyze(grey, greyChange);
+        timer.Update(BlankScreenDetection.Assess(greyAgain, profiles, timer.LastProfileId), true, true, 0, start + 11 * frequency);
+        Check(timer.IsActive && !timer.IsTransitioning && timer.GetElapsed(start + 12 * frequency) == TimeSpan.FromSeconds(8));
+    }
+
+    private static void TestUnselectedBlankProfiles()
+    {
+        using var grey = MakeFrame(Color.Gray);
+        using var black = MakeFrame(Color.Black);
+        using var dark = MakeFrame(Color.FromArgb(18, 12, 8));
+        BlankFrameFeatures greyFirst = BlankScreenDetection.Analyze(grey, null);
+        BlankScreenProfile profile = Profile(greyFirst);
+        BlankFrameFeatures blackFirst = BlankScreenDetection.Analyze(black, null);
+        Equal(BlankClassification.Content, BlankScreenDetection.Assess(
+            BlankScreenDetection.Analyze(black, blackFirst), [profile], null).Classification);
+        BlankFrameFeatures darkFirst = BlankScreenDetection.Analyze(dark, null);
+        Equal(BlankClassification.Content, BlankScreenDetection.Assess(
+            BlankScreenDetection.Analyze(dark, darkFirst), [profile], null).Classification);
+        using var textured = MakeFrame(Color.Black);
+        using (Graphics graphics = Graphics.FromImage(textured))
+            graphics.FillRectangle(Brushes.DimGray, 30, 30, 140, 90);
+        BlankFrameFeatures texturedFirst = BlankScreenDetection.Analyze(textured, null);
+        Equal(BlankClassification.Content, BlankScreenDetection.Assess(
+            BlankScreenDetection.Analyze(textured, texturedFirst), [profile, Profile(blackFirst)], null).Classification);
+        Equal(BlankClassification.Unknown, BlankScreenDetection.Assess(
+            BlankScreenDetection.Analyze(black, blackFirst), [], null).Classification);
+    }
+
+    private static void TestBlankTransitionSafety()
+    {
+        long start = Stopwatch.GetTimestamp();
+        long frequency = Stopwatch.Frequency;
+        Guid grey = Guid.NewGuid(), black = Guid.NewGuid();
+        var candidate = new BlankFrameAssessment(BlankClassification.BlankCandidate, grey);
+        var transition = new BlankFrameAssessment(BlankClassification.ProfileTransition, black);
+        var timer = new BlankScreenTimer();
+        timer.Update(candidate, true, true, 0, start);
+        timer.Update(transition, true, true, 0, start + frequency);
+        timer.ValidateEvidence(true, start + 2 * frequency);
+        Check(!timer.IsActive);
+        timer.Update(candidate, true, true, 0, start + 3 * frequency);
+        timer.Update(transition, true, true, 0, start + 4 * frequency);
+        timer.ValidateEvidence(false, 0);
+        Check(!timer.IsActive);
+
+        TimeSpan maximumAge = TimeSpan.FromSeconds(3);
+        long now = Stopwatch.GetTimestamp();
+        AudioMeasurement silence = Measurement(double.NegativeInfinity, double.NegativeInfinity,
+            double.NegativeInfinity, double.NegativeInfinity);
+        AudioMeasurement active = Measurement(-20, -30, -20, -30);
+        foreach (bool fresh in new[]
+        {
+            BlankScreenDetection.HasFreshEvidence(true, true, BlankClassification.BlankCandidate, now, active, maximumAge),
+            BlankScreenDetection.HasFreshEvidence(true, true, BlankClassification.BlankCandidate, now, null, maximumAge),
+            BlankScreenDetection.HasFreshEvidence(true, true, BlankClassification.BlankCandidate, now - 10 * frequency, silence, maximumAge),
+            BlankScreenDetection.HasFreshEvidence(true, true, BlankClassification.BlankCandidate, now,
+                silence with { Timestamp = now - 10 * frequency }, maximumAge)
+        })
+        {
+            timer.Update(candidate, true, true, 0, start);
+            timer.Update(transition, true, true, 0, start + frequency);
+            timer.ValidateEvidence(fresh, 0);
+            Check(!timer.IsActive);
+        }
+    }
+
+    private static void TestBlankTransitionConfidence()
+    {
+        long start = Stopwatch.GetTimestamp();
+        Guid grey = Guid.NewGuid(), black = Guid.NewGuid();
+        var candidate = new BlankFrameAssessment(BlankClassification.BlankCandidate, grey);
+        var transition = new BlankFrameAssessment(BlankClassification.ProfileTransition, black);
+        var timer = new BlankScreenTimer();
+        timer.Update(transition, true, true, 0, start);
+        Check(!timer.IsActive);
+        timer.Update(candidate, true, true, 0, start);
+        timer.Update(transition, true, true, 0, start + Stopwatch.Frequency);
+        timer.Update(transition, true, true, 0, start + 2 * Stopwatch.Frequency);
+        Check(!timer.IsActive);
+        timer.Update(candidate, true, true, 0, start);
+        timer.Update(new BlankFrameAssessment(BlankClassification.ProfileTransition, grey), true, true, 0, start + Stopwatch.Frequency);
+        Check(!timer.IsActive);
+        timer.Update(candidate, true, true, 0, start);
+        timer.Update(transition, true, true, 0, start + Stopwatch.Frequency);
+        timer.Update(new BlankFrameAssessment(BlankClassification.Unknown, null), true, true, 0, start + 2 * Stopwatch.Frequency);
+        Check(!timer.IsActive);
+        timer.Update(candidate, true, true, 0, start);
+        timer.Update(transition, true, true, 0, start + Stopwatch.Frequency);
+        timer.Update(candidate, true, true, 0, start + 2 * Stopwatch.Frequency);
+        Check(timer.IsActive && timer.LastProfileId == grey && timer.GetElapsed(start + 2 * Stopwatch.Frequency) == TimeSpan.Zero);
+    }
+
+    private static void TestBlankProfilePersistence()
+    {
+        string path = Path.Combine(_folder, "profiles", "state.json");
+        var grey = new BlankScreenProfile { Name = "DVCPro Grey", VideoDevice = "capture", Input = "S-Video", Red = 120, Green = 120, Blue = 120 };
+        var black = new BlankScreenProfile { Name = "DVCPro Black", VideoDevice = "capture", Input = "S-Video" };
+        AppStateService.Save(new AppState { BlankProfiles = [grey, black] }, path);
+        AppState state = AppStateService.Load(path);
+        Check(state.BlankProfiles.Count == 2 && state.BlankProfiles[0].Id == grey.Id &&
+            state.BlankProfiles[1].Id == black.Id && state.BlankProfiles[0].Red == 120);
+    }
+
+    private static void TestLegacyBlankProfile()
+    {
+        string path = Path.Combine(_folder, "legacy-profile.json");
+        File.WriteAllText(path, """
+            {"BlankProfiles":[{"Version":1,"Name":"Legacy Grey","VideoDevice":"capture","Input":"S-Video",
+            "Red":128,"Green":128,"Blue":128,"ColorVariation":0,"EdgeDetail":0}]}
+            """);
+        AppState state = AppStateService.Load(path);
+        Check(state.BlankProfiles.Count == 1 && state.BlankProfiles[0].Id != Guid.Empty);
+        using var frame = MakeFrame(Color.Gray);
+        BlankFrameFeatures first = BlankScreenDetection.Analyze(frame, null);
+        Equal(BlankClassification.BlankCandidate, BlankScreenDetection.Assess(
+            BlankScreenDetection.Analyze(frame, first), state.BlankProfiles, null).Classification);
+    }
 
     private static AudioMeasurement Measurement(double lp, double lr, double rp, double rr) =>
         new(lp, lr, rp, rr, Stopwatch.GetTimestamp());
@@ -684,10 +1321,39 @@ internal static class Program
         using var recording = new RecordingService();
         int previewFrames = 0;
         string? error = null;
+        string? profileState = Environment.GetEnvironmentVariable("TLCS_TEST_BLANK_PROFILES_STATE");
+        var hardwareEquipment = new BlankEquipmentProfile();
+        if (!string.IsNullOrEmpty(profileState))
+        {
+            AppState state = AppStateService.Load(profileState);
+            BlankEquipmentService.MigrateLegacy(state);
+            hardwareEquipment.Signatures.AddRange(state.BlankEquipmentProfiles
+                .Where(item => item.Input == "S-Video").SelectMany(item => item.Signatures));
+        }
+        List<BlankScreenProfile> hardwareProfiles = hardwareEquipment.Signatures;
+        var matches = new Dictionary<Guid, int>();
+        BlankFrameFeatures? previousFrame = null;
+        long lastFrameTicks = 0;
+        var sync = new object();
         recording.PreviewFrameReady += (_, preview) =>
         {
-            preview.Image.Dispose();
-            Interlocked.Increment(ref previewFrames);
+            try
+            {
+                if (hardwareProfiles.Count > 0)
+                {
+                    BlankFrameFeatures current = BlankScreenDetection.Analyze(preview.Image, previousFrame);
+                    lock (sync)
+                    {
+                        previousFrame = current;
+                        lastFrameTicks = preview.Timestamp;
+                        foreach (BlankScreenProfile profile in hardwareProfiles)
+                            if (BlankScreenDetection.Classify(current, profile) == BlankClassification.BlankCandidate)
+                                matches[profile.Id] = matches.GetValueOrDefault(profile.Id) + 1;
+                    }
+                }
+                Interlocked.Increment(ref previewFrames);
+            }
+            finally { preview.Image.Dispose(); }
         };
         recording.RecordingError += (_, message) => error = message;
         try
@@ -697,6 +1363,7 @@ internal static class Program
             int freshChecks = 0, unavailableChecks = 0;
             double? lastPts = null;
             int distinctWindows = 0;
+            var actualAudio = new List<AudioMeasurement>();
             for (int second = 1; second <= 28; second++)
             {
                 await Task.Delay(TimeSpan.FromSeconds(1));
@@ -705,6 +1372,7 @@ internal static class Program
                 {
                     lastPts = measurement.MediaStartSeconds;
                     distinctWindows++;
+                    actualAudio.Add(measurement);
                 }
                 if (second >= 8)
                 {
@@ -715,10 +1383,50 @@ internal static class Program
             int frames = Volatile.Read(ref previewFrames);
             long dropped = recording.DroppedFrames;
             Check(recording.IsRecording);
-            await recording.StopSessionAsync();
             Console.WriteLine($"DSHOW {freshChecks} fresh checks, {unavailableChecks} unavailable checks, {distinctWindows} audio windows, {frames} preview frames, {dropped} dropped frames");
+            Console.WriteLine($"DSHOW clock: {recording.AudioClockDiagnostics}");
+            Console.WriteLine($"DSHOW clock failures: {recording.AudioClockFailures}");
+            Console.WriteLine($"DSHOW last rejection: {recording.AudioClockLastRejection}");
             if (unavailableChecks != 0 || freshChecks != 21 || distinctWindows < 20 || frames < 40 || error is not null)
                 throw new InvalidOperationException($"DirectShow monitoring failed: fresh={freshChecks}, unavailable={unavailableChecks}, windows={distinctWindows}, preview={frames}, error={error}");
+            if (hardwareProfiles.Count > 0)
+            {
+                var source = new AudioSourceInfo(AudioSourceKind.VideoDevicePin, videoDevice, videoDevice, audioPin);
+                BlankAudioCalibration calibration = BlankScreenDetection.LearnAudio(actualAudio.TakeLast(5).ToArray(), source)
+                    ?? throw new InvalidOperationException("Hardware background could not be calibrated.");
+                BlankScreenProfile[] matched;
+                BlankFrameFeatures? liveFrame;
+                long liveFrameTicks;
+                lock (sync)
+                {
+                    matched = hardwareProfiles.Where(p => matches.GetValueOrDefault(p.Id) >= 5).ToArray();
+                    liveFrame = previousFrame;
+                    liveFrameTicks = lastFrameTicks;
+                }
+                AudioMeasurement? liveAudio = recording.LatestAudioMeasurement;
+                Console.WriteLine($"DSHOW saved profiles: {hardwareProfiles.Count}, profiles matching current live screen: {matched.Length}");
+                Check(matched.Length > 0);
+                foreach (BlankScreenProfile profile in matched)
+                {
+                    profile.AudioCalibration = calibration;
+                    Check(BlankScreenDetection.AudioMatches(profile.AudioCalibration, source, liveAudio));
+                    Equal(BlankClassification.BlankCandidate, BlankScreenDetection.Assess(liveFrame!, [profile], null).Classification);
+                    Check(BlankScreenDetection.BlockReason(true, false, profile, source, BlankClassification.BlankCandidate,
+                        liveFrameTicks, liveAudio, TimeSpan.FromSeconds(3), true) is null);
+                }
+                BlankFrameAssessment combined = BlankScreenDetection.Assess(liveFrame!, hardwareProfiles, null);
+                Equal(BlankClassification.BlankCandidate, combined.Classification);
+                BlankScreenProfile combinedProfile = hardwareProfiles.Single(p => p.Id == combined.ProfileId);
+                Check(BlankScreenDetection.BlockReason(true, false, combinedProfile, source, combined.Classification,
+                    liveFrameTicks, liveAudio, TimeSpan.FromSeconds(3), true) is null);
+                var timer = new BlankScreenTimer();
+                long timestamp = Stopwatch.GetTimestamp();
+                timer.Update(combined, true, true, 0, timestamp);
+                timer.Update(combined, true, true, 0, timestamp + Stopwatch.Frequency);
+                Check(timer.GetElapsed(timestamp + Stopwatch.Frequency) >= TimeSpan.FromSeconds(1));
+                Console.WriteLine($"DSHOW live profile RGB: {string.Join("; ", matched.Select(p => $"{p.Red:0}/{p.Green:0}/{p.Blue:0}"))}");
+            }
+            await recording.StopSessionAsync();
             RecordingQualityResult quality = await new RecordingQualityService().AnalyzeAsync(_ffmpeg, output, true, CancellationToken.None);
             Check(quality.HasVideo && quality.HasAudio);
         }

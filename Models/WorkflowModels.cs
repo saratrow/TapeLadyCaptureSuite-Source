@@ -61,6 +61,8 @@ internal sealed class CaptureHistoryItem
     public string TapeLabel { get; set; } = string.Empty;
     public string Notes { get; set; } = string.Empty;
     public string OutputPath { get; set; } = string.Empty;
+    public string? FinishedOutputPath { get; set; }
+    public ReviewPromotion? PendingReviewPromotion { get; set; }
     public long FileSizeBytes { get; set; }
     public CaptureReviewStatus ReviewStatus { get; set; } = CaptureReviewStatus.NeedsReview;
     public CaptureReviewDisposition? ReviewDisposition { get; set; }
@@ -73,6 +75,29 @@ internal sealed class CaptureHistoryItem
     public DateTime? ReviewedAt { get; set; }
     public DateTime? DiscardedAt { get; set; }
     public RecordingQualityResult? Quality { get; set; }
+    public bool HiddenFromReview { get; set; }
+    public List<BlankScreenProfile> BlankScreenSignatures { get; set; } = [];
+}
+
+internal sealed class ReviewPromotion
+{
+    public string OriginalPath { get; set; } = string.Empty;
+    public string FinishedPath { get; set; } = string.Empty;
+    public string StagingPath { get; set; } = string.Empty;
+    public long SizeBytes { get; set; }
+    public DateTime ModifiedUtc { get; set; }
+    public string Sha256 { get; set; } = string.Empty;
+    public bool AwaitingCopy { get; set; }
+    public bool AwaitingHash { get; set; }
+    public long OriginalSizeBytes { get; set; }
+    public DateTime OriginalModifiedUtc { get; set; }
+    public CaptureReviewStatus Status { get; set; }
+    public double? OriginalDurationSeconds { get; set; }
+    public double? FinalDurationSeconds { get; set; }
+    public double? TrimStartSeconds { get; set; }
+    public double? TrimEndSeconds { get; set; }
+    public TrimMethod? TrimMethod { get; set; }
+    public DateTime ReviewedAt { get; set; }
 }
 
 internal enum QualityState
@@ -126,7 +151,35 @@ internal sealed class BlankScreenProfile
     public double Blue { get; set; }
     public double ColorVariation { get; set; }
     public double EdgeDetail { get; set; }
+    public BlankAudioCalibration? AudioCalibration { get; set; }
     public override string ToString() => Name;
+}
+
+internal sealed class BlankAudioCalibration
+{
+    public AudioSourcePreference? Source { get; set; }
+    public double LeftPeakDb { get; set; }
+    public double LeftRmsDb { get; set; }
+    public double RightPeakDb { get; set; }
+    public double RightRmsDb { get; set; }
+}
+
+internal sealed class BlankEquipmentProfile
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string Name { get; set; } = string.Empty;
+    public string VideoDevice { get; set; } = string.Empty;
+    public string Input { get; set; } = string.Empty;
+    public List<BlankScreenProfile> Signatures { get; set; } = [];
+    public override string ToString() => Name;
+}
+
+internal sealed class BlankEquipmentSelection
+{
+    public string VideoDevice { get; set; } = string.Empty;
+    public string Input { get; set; } = string.Empty;
+    public AudioSourcePreference? AudioSource { get; set; }
+    public Guid EquipmentId { get; set; }
 }
 
 internal enum CaptureReviewStatus
@@ -161,4 +214,7 @@ internal sealed class AppState
     public List<QueueItem> Queue { get; set; } = [];
     public List<CaptureHistoryItem> History { get; set; } = [];
     public List<BlankScreenProfile> BlankProfiles { get; set; } = [];
+    public List<BlankEquipmentProfile> BlankEquipmentProfiles { get; set; } = [];
+    public List<BlankEquipmentSelection> BlankEquipmentSelections { get; set; } = [];
+    public bool LegacyBlankProfilesMigrated { get; set; }
 }
